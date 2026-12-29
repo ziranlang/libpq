@@ -14,3 +14,7 @@ cc -std=c99 -DREFERENCE -I"$lib" -I"$pg/include" tests/results.c -L"$lib" -Wl,-r
 cc -std=c99 -Wall -Wextra -Werror -I. tests/results.c -o "$work/results-module"
 "$work/results-reference"
 "$work/results-module"
+cc -std=c99 -DREFERENCE -I"$lib" -I"$pg/include" tests/conninfo.c -L"$lib" -Wl,-rpath,"$lib" -lpq -o "$work/conninfo-reference"
+cc -std=c99 -Wall -Wextra -Werror -I. tests/conninfo.c -o "$work/conninfo-module"
+"$work/conninfo-reference"
+"$work/conninfo-module"

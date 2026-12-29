@@ -4,6 +4,14 @@ Include `<libpq-fe.h>` in a Ziran C99 client. `PQescapeBytea` returns SQL litera
 
 Import `libpq.c` for managed values. Pass byte arrays to escape, strings to decode, and UTF-8 strings with a PostgreSQL encoding ID to measure (6 for UTF-8). The adapter releases buffers and returns null on invalid argument types or allocation failure. Use C for raw non-UTF-8 input. This package has no connection or query API.
 
+## Parse connection strings in C99
+
+`PQconninfoParse("postgresql://[::1],db:5000/catalog", &error)` returns a table of `PQconninfoOption` records ending at a null `keyword`. Here `host` is `::1,db` and `port` is `,5000`. Keyword strings such as `dbname='two words'` use libpq quoting and backslash rules. Later assignments replace earlier ones. Omitted options have a null `val`. The parser reads no environment variables or service files and opens no connections.
+
+On success, release the table and its copied values with `PQconninfoFree`. Treat metadata as read-only. On failure the result is null. Pass a `char **` for a diagnostic to release with `PQfreemem`, or pass `NULL` to omit it. Diagnostics can contain input text.
+
+The parser adapts PostgreSQL 17.4 `fe-connect.c` under the PostgreSQL License, using the bytes module's `zx_hex_digit` after splitting URI components. The option metadata matches the reference build below, including its SSL and GSS defaults. Run `./ziran run modules/libpq/tests/conninfo.c` from the SDK.
+
 ## Construct results in C99
 
 Create a `PGresult` with `PQmakeEmptyPGresult(NULL, status)` and supply `PGresAttDesc` columns once with `PQsetResultAttrs`. `PQsetvalue` copies exactly the specified bytes. Write at row `PQntuples(result)` to append a row with all other columns initially NULL. Check each setter for failure. A NULL pointer or length −1 stores SQL NULL. Use `PQgetisnull` to distinguish it from a zero-length value and `PQgetlength` for binary data.

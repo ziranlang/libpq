@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "../bytes/ziran_bytes.h"
+#include "conninfo.h"
 
 /* Connection-free libpq uses octal and doubles SQL backslashes. */
 static inline unsigned char *PQescapeBytea(const unsigned char *src, size_t n,
