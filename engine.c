@@ -13,7 +13,9 @@ typedef struct Connection {
   ZxRuntime *runtime;
   PGconn *pg;
   uint32_t guest;
-  bool watched;
+  /* Callbacks that run now, while libpq uses the connection. */
+  int callbacks;
+  bool watched, ended;
   FILE *trace;
   char *traced;
   size_t traced_size;
@@ -23,8 +25,18 @@ static _Thread_local Connection *connections;
 /* The PGconn that a call is connecting, before the provider has its record. */
 static _Thread_local uint32_t connecting;
 
+/* Whether a connection was dropped during one of its callbacks. */
+static _Thread_local bool connections_ended;
+
 static Connection *connection_at(int64_t address) {
   return object_pointer(address, ZP_CONNECTION);
+}
+
+static int connection_run(Connection *c, int event, int64_t *at, size_t count) {
+  c->callbacks++;
+  int ok = engine_run(c->guest, event, at, count);
+  c->callbacks--;
+  return ok;
 }
 
 static PGconn *pg_at(int64_t address) {
@@ -167,17 +179,17 @@ static int result_watch(PGEventId id, void *info, void *pass) {
   if (id == PGEVT_RESULTCREATE) {
     PGresult *r = ((PGEventResultCreate *)info)->result;
     int64_t at[] = {result_out(r)};
-    if (at[0] && engine_run(c->guest, ZP_EVENT_CREATED, at, 1)) {
+    if (at[0] && connection_run(c, ZP_EVENT_CREATED, at, 1)) {
       PQresultSetInstanceData(r, result_watch, (void *)(uintptr_t)at[0]);
     }
   } else if (id == PGEVT_RESULTDESTROY) {
     PGresult *r = ((PGEventResultDestroy *)info)->result;
     int64_t at[] = {(int64_t)(uintptr_t)PQresultInstanceData(r, result_watch)};
     if (at[0]) {
-      engine_run(c->guest, ZP_EVENT_DROPPED, at, 1);
+      connection_run(c, ZP_EVENT_DROPPED, at, 1);
     }
   } else if (id == PGEVT_CONNRESET) {
-    engine_run(c->guest, ZP_EVENT_RESET, NULL, 0);
+    connection_run(c, ZP_EVENT_RESET, NULL, 0);
   }
   return 1;
 }
@@ -202,7 +214,7 @@ static void notice_run(void *arg, const PGresult *r) {
   Connection *c = arg;
   int64_t at[] = {result_out(r)};
   if (at[0]) {
-    engine_run(c->guest, ZP_EVENT_NOTICE, at, 1);
+    connection_run(c, ZP_EVENT_NOTICE, at, 1);
   }
 }
 
@@ -232,6 +244,35 @@ static Connection *connection_of(PGconn *pg) {
                     : NULL;
 }
 
+static void connection_end(Connection *c) {
+  Connection **at = &connections;
+  PQfinish(c->pg);
+  while (*at && *at != c) {
+    at = &(*at)->next;
+  }
+  if (*at) {
+    *at = c->next;
+  }
+  if (c->trace) {
+    fclose(c->trace);
+    free(c->traced);
+  }
+  free(c);
+}
+
+/* End the connections that the program dropped during a callback. */
+static void connections_sweep(void) {
+  connections_ended = false;
+  for (Connection *c = connections, *next; c; c = next) {
+    next = c->next;
+    if (c->ended && !c->callbacks) {
+      connection_end(c);
+    } else if (c->ended) {
+      connections_ended = true;
+    }
+  }
+}
+
 static int64_t object_end(EngineObject *o) {
   void *p = o->pointer;
   int kind = o->kind;
@@ -242,19 +283,12 @@ static int64_t object_end(EngineObject *o) {
   } else if (kind == ZP_CANCEL_CONNECTION) {
     PQcancelFinish(p);
   } else if (kind == ZP_CONNECTION) {
-    Connection *c = p, **at = &connections;
-    PQfinish(c->pg);
-    while (*at && *at != c) {
-      at = &(*at)->next;
+    Connection *c = p;
+    if (c->callbacks) {
+      c->ended = connections_ended = true;
+    } else {
+      connection_end(c);
     }
-    if (*at) {
-      *at = c->next;
-    }
-    if (c->trace) {
-      fclose(c->trace);
-      free(c->traced);
-    }
-    free(c);
   }
   return 0;
 }
@@ -898,6 +932,45 @@ static void op_key_password(int64_t *at) {
   at[0] = length;
 }
 
+/* Whether an operation only reads the connection in its first slot. libpq is still
+ * using a connection while a callback runs, so nothing else is allowed there. */
+static bool operation_reads(int operation, const int64_t *at) {
+  switch (operation) {
+  case ZP_OP_TEXT:
+  case ZP_OP_ESCAPE:
+  case ZP_OP_OPTIONS:
+  case ZP_OP_SSL_NAMES:
+    return true;
+  case ZP_OP_TRACE:
+    return at[1] == ZP_TRACE_READ;
+  case ZP_OP_SETTING:
+    return at[1] == ZP_PQsetErrorVerbosity || at[1] == ZP_PQsetErrorContextVisibility;
+  case ZP_OP_NUMBER:
+    switch (at[1]) {
+    case ZP_PQstatus:
+    case ZP_PQtransactionStatus:
+    case ZP_PQprotocolVersion:
+    case ZP_PQserverVersion:
+    case ZP_PQsocket:
+    case ZP_PQbackendPID:
+    case ZP_PQpipelineStatus:
+    case ZP_PQconnectionNeedsPassword:
+    case ZP_PQconnectionUsedPassword:
+    case ZP_PQconnectionUsedGSSAPI:
+    case ZP_PQclientEncoding:
+    case ZP_PQsslInUse:
+    case ZP_PQgssEncInUse:
+    case ZP_PQisnonblocking:
+    case ZP_PQsslStruct:
+    case ZP_PQgetssl:
+    case ZP_PQgetgssctx:
+    case ZP_PQisthreadsafe:
+      return true;
+    }
+  }
+  return false;
+}
+
 static ZxValue engine_native(ZxRuntime *r, ZxValue self, const ZxValue *args,
                              size_t count) {
 #define ENGINE_ENTRY(name, function) op_##function,
@@ -914,8 +987,18 @@ static ZxValue engine_native(ZxRuntime *r, ZxValue self, const ZxValue *args,
   EngineFrame f;
   engine_enter(r, &f);
   memcpy(at, engine_bytes(address, sizeof at), sizeof at);
+  if (connections && !operation_reads((int)args[0].number, at)) {
+    for (Connection *c = connections; c; c = c->next) {
+      if (c->callbacks && c->runtime == r && at[0] == c->guest + ENGINE_POINTER) {
+        engine_throw("libpq: a callback can read its connection, but not use it");
+      }
+    }
+  }
   operations[(int)args[0].number](at);
   engine_store(address, at, sizeof at);
+  if (connections_ended) {
+    connections_sweep();
+  }
   engine_leave(&f);
   return zx_void();
 }

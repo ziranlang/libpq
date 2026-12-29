@@ -33,6 +33,7 @@ Results, notices, events and texts behave as in libpq. A `PGresult` lives in the
 
 - `PQgetssl`, `PQsslStruct` and `PQgetgssctx` return an address that tells whether the connection has such a structure. A ZX program cannot call OpenSSL or GSSAPI with it.
 - `PQtrace` writes to the given stream after each libpq call.
+- A notice or event function can read its connection, but not run commands on it or close it.
 - `PQsocket` gives the number of the socket for `PQsocketPoll`. Do not close it.
 - `lo_import`, `lo_export`, service files, password files and certificates use the files of the computer, as libpq does.
 - `PQregisterThreadLock` and `PQsetSSLKeyPassHook_OpenSSL` apply to the runtime of the program.
