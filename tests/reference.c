@@ -122,12 +122,35 @@ int main(void) {
   }
   assert(!PQunescapeBytea(NULL, &n));
   PQfreemem(NULL);
+  /* Compare bounded prefixes of raw SQL_ASCII, including the first NUL. */
+  char raw[257], escaped[515];
+  for (int i = 0; i < 257; ++i) raw[i] = (char)(i + 1);
+  for (size_t i = 0; i <= sizeof raw; ++i) {
+    size_t count = PQescapeString(escaped, raw, i);
+    fwrite(&count, sizeof count, 1, stdout);
+    fwrite(escaped, 1, count + 1, stdout);
+  }
+  /* Sweep both Unicode interval tables, including every boundary. */
+  for (unsigned u = 0; u <= 0x10ffff; ++u) {
+    if (u >= 0xd800 && u <= 0xdfff) continue;
+    char text[5] = {0};
+    unsigned v = u;
+    int len = v < 128 ? 1 : v < 2048 ? 2 : v < 65536 ? 3 : 4;
+    for (int i = len - 1; i > 0; --i) {
+      text[i] = (char)(128 | (v & 63));
+      v >>= 6;
+    }
+    text[0] = (char)(v | (len == 1 ? 0 : len == 2 ? 192 : len == 3 ? 224 : 240));
+    putchar(PQdsplen(text, 6) + 1);
+  }
   for (int enc = -1; enc <= 42; ++enc) {
+    field(pg_encoding_to_char(enc));
     for (int c = 0; c < 256; ++c) {
       for (int second = 0; second < 256; ++second) {
         char s[5] = {(char)c, (char)second, 'a', 'b', 0};
         putchar(PQmblen(s, enc));
         putchar(PQmblenBounded(s, enc));
+        putchar(PQdsplen(s, enc) + 1);
       }
     }
   }

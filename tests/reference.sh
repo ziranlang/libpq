@@ -18,3 +18,9 @@ cc -std=c99 -DREFERENCE -I"$lib" -I"$pg/include" tests/conninfo.c -L"$lib" -Wl,-
 cc -std=c99 -Wall -Wextra -Werror -I. tests/conninfo.c -o "$work/conninfo-module"
 "$work/conninfo-reference"
 "$work/conninfo-module"
+cc -std=c99 -DREFERENCE -I"$lib" -I"$pg/include" tests/encoding.c -L"$lib" -Wl,-rpath,"$lib" -lpq -o "$work/encoding-reference"
+cc -std=c99 -Wall -Wextra -Werror -I. tests/encoding.c -o "$work/encoding-module"
+for name in '' UTF-8 windows-932 bogus; do
+  PGCLIENTENCODING=$name "$work/encoding-reference"
+  PGCLIENTENCODING=$name "$work/encoding-module"
+done

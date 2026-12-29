@@ -4,6 +4,16 @@ Include `<libpq-fe.h>` in a Ziran C99 client. `PQescapeBytea` returns SQL litera
 
 Import `libpq.c` for managed values. Pass byte arrays to escape, strings to decode, and UTF-8 strings with a PostgreSQL encoding ID to measure (6 for UTF-8). The adapter releases buffers and returns null on invalid argument types or allocation failure. Use C for raw non-UTF-8 input. This package has no connection or query API.
 
+## Encodings and string escaping
+
+`pg_char_to_encoding("UTF-8")` returns 6. `pg_encoding_to_char(6)` returns the static name `UTF8`. Unknown names return −1 and unknown IDs return an empty string. `pg_valid_server_encoding` returns the ID or −1, while `pg_valid_server_encoding_id` returns 1 or 0. For example, SJIS (35) is client-only. `PQenv2encoding()` reads `PGCLIENTENCODING` and returns SQL_ASCII (0) for an unset, empty or unknown value.
+
+`PQdsplen(text, id)` measures the first character in display columns. Provide the full predicted byte count in C, even for malformed input. PostgreSQL decodes UTF-8 without validation and gives nonspacing characters precedence over wide ones. The module uses PostgreSQL 17.4 `encnames.c`, `wchar.c` and its generated Unicode intervals because the bytes module validates UTF-8 and does not supply these display rules.
+
+`PQescapeString(out, src, n)` needs `2*n + 1` bytes of output space. It stops at NUL or `n` bytes and returns the output length excluding NUL. Managed `PQescapeString(text)` returns the escaped string. Both forms double single quotes and backslashes without adding delimiters. These are libpq’s initial SQL_ASCII settings, independent of `PQenv2encoding()`. They cannot account for a live connection’s settings. Use query parameters for untrusted data.
+
+From the SDK run `./ziran run modules/libpq/tests/encoding.c` and `./ziran run modules/libpq/tests/encoding.ts`. The native reference suite also compares every Unicode scalar and all first and second byte pairs across encoding IDs.
+
 ## Parse connection strings in C99
 
 `PQconninfoParse("postgresql://[::1],db:5000/catalog", &error)` returns a table of `PQconninfoOption` records ending at a null `keyword`. Here `host` is `::1,db` and `port` is `,5000`. Keyword strings such as `dbname='two words'` use libpq quoting and backslash rules. Later assignments replace earlier ones. Omitted options have a null `val`. The parser reads no environment variables or service files and opens no connections.

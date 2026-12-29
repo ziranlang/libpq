@@ -143,6 +143,8 @@ static inline int PQmblenBounded(const char *s, int encoding) {
   return i;
 }
 
+#include "encoding.h"
+
 /* Connection-free PGresults, following PostgreSQL 17.4 fe-exec.c. */
 #include <limits.h>
 typedef unsigned int Oid;
