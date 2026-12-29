@@ -4,7 +4,7 @@
   "license": "BSD-3-Clause AND PostgreSQL",
   "description": "PostgreSQL C99 connection string parsing, results, field metadata, escaping, encoding names and character widths.",
   "entries": {"libpq": {"source": "libpq.c", "kind": "library"}},
-  "dependencies": {"ziran/bytes": "6ebcb932c40e84bbbb3b9e5648373d6ceb7420e8"},
+  "dependencies": {"ziran/bytes": "7a3423e316514cb7ac2054669ee8fb746e7f5972"},
   "hosts": {"include": ["libpq-fe.h", "libpq-events.h", "conninfo.h", "encoding.h", "print.h", "pqexpbuffer.h"]},
   "assets": ["LICENSE"]
 }
