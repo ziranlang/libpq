@@ -141,4 +141,370 @@ static inline int PQmblenBounded(const char *s, int encoding) {
   }
   return i;
 }
+
+/* Connection-free PGresults, following PostgreSQL 17.4 fe-exec.c. */
+#include <limits.h>
+typedef unsigned int Oid;
+#define InvalidOid ((Oid)0)
+typedef struct pg_conn PGconn;
+
+typedef enum {
+  PGRES_EMPTY_QUERY,
+  PGRES_COMMAND_OK,
+  PGRES_TUPLES_OK,
+  PGRES_COPY_OUT,
+  PGRES_COPY_IN,
+  PGRES_BAD_RESPONSE,
+  PGRES_NONFATAL_ERROR,
+  PGRES_FATAL_ERROR,
+  PGRES_COPY_BOTH,
+  PGRES_SINGLE_TUPLE,
+  PGRES_PIPELINE_SYNC,
+  PGRES_PIPELINE_ABORTED,
+  PGRES_TUPLES_CHUNK
+} ExecStatusType;
+
+#define PG_COPYRES_ATTRS 1
+#define PG_COPYRES_TUPLES 2
+#define PG_COPYRES_EVENTS 4
+#define PG_COPYRES_NOTICEHOOKS 8
+
+typedef struct pgresAttDesc {
+  char *name;
+  Oid tableid;
+  int columnid, format;
+  Oid typid;
+  int typlen, atttypmod;
+} PGresAttDesc;
+
+typedef struct pq_block {
+  struct pq_block *next;
+  void *data;
+} pq_block;
+
+typedef struct {
+  char *value;
+  int len;
+} pq_cell;
+
+typedef struct pg_result {
+  ExecStatusType status;
+  int fields, count, capacity, binary;
+  PGresAttDesc *attrs;
+  pq_cell **rows;
+  pq_block *blocks;
+  size_t bytes;
+  char empty[1];
+} PGresult;
+
+static inline PGresult *PQmakeEmptyPGresult(PGconn *conn, ExecStatusType status) {
+  if (conn) {
+    return NULL;
+  }
+  PGresult *r = calloc(1, sizeof(PGresult));
+  if (r) {
+    r->status = status;
+    r->bytes = sizeof(PGresult);
+  }
+  return r;
+}
+
+static inline ExecStatusType PQresultStatus(const PGresult *r) {
+  return r ? r->status : PGRES_FATAL_ERROR;
+}
+
+static inline char *PQresStatus(ExecStatusType status) {
+  switch (status) {
+  case PGRES_EMPTY_QUERY:
+    return "PGRES_EMPTY_QUERY";
+  case PGRES_COMMAND_OK:
+    return "PGRES_COMMAND_OK";
+  case PGRES_TUPLES_OK:
+    return "PGRES_TUPLES_OK";
+  case PGRES_COPY_OUT:
+    return "PGRES_COPY_OUT";
+  case PGRES_COPY_IN:
+    return "PGRES_COPY_IN";
+  case PGRES_BAD_RESPONSE:
+    return "PGRES_BAD_RESPONSE";
+  case PGRES_NONFATAL_ERROR:
+    return "PGRES_NONFATAL_ERROR";
+  case PGRES_FATAL_ERROR:
+    return "PGRES_FATAL_ERROR";
+  case PGRES_COPY_BOTH:
+    return "PGRES_COPY_BOTH";
+  case PGRES_SINGLE_TUPLE:
+    return "PGRES_SINGLE_TUPLE";
+  case PGRES_PIPELINE_SYNC:
+    return "PGRES_PIPELINE_SYNC";
+  case PGRES_PIPELINE_ABORTED:
+    return "PGRES_PIPELINE_ABORTED";
+  case PGRES_TUPLES_CHUNK:
+    return "PGRES_TUPLES_CHUNK";
+  default:
+    return "invalid ExecStatusType code";
+  }
+}
+
+/* Keep every returned pointer valid until PQclear, including replaced values. */
+static inline void *PQresultAlloc(PGresult *r, size_t n) {
+  if (!r) {
+    return NULL;
+  }
+  if (!n) {
+    return r->empty;
+  }
+  if (n > (size_t)-1 - sizeof(pq_block) ||
+      r->bytes > (size_t)-1 - sizeof(pq_block) - n) {
+    return NULL;
+  }
+  pq_block *b = malloc(sizeof(pq_block));
+  if (!b) {
+    return NULL;
+  }
+  b->data = malloc(n);
+  if (!b->data) {
+    free(b);
+    return NULL;
+  }
+  b->next = r->blocks;
+  r->blocks = b;
+  r->bytes += sizeof(pq_block) + n;
+  return b->data;
+}
+
+static inline size_t PQresultMemorySize(const PGresult *r) {
+  return r ? r->bytes : 0;
+}
+
+static inline void PQclear(PGresult *r) {
+  if (!r) {
+    return;
+  }
+  while (r->blocks) {
+    pq_block *b = r->blocks;
+    r->blocks = b->next;
+    free(b->data);
+    free(b);
+  }
+  free(r->rows);
+  free(r);
+}
+
+static inline int PQsetResultAttrs(PGresult *r, int n, PGresAttDesc *attrs) {
+  if (!r || r->fields) {
+    return 0;
+  }
+  if (n <= 0 || !attrs) {
+    return 1;
+  }
+  if ((size_t)n > (size_t)-1 / sizeof(PGresAttDesc)) {
+    return 0;
+  }
+  PGresAttDesc *a = PQresultAlloc(r, n * sizeof(PGresAttDesc));
+  if (!a) {
+    return 0;
+  }
+  memcpy(a, attrs, n * sizeof(PGresAttDesc));
+  int binary = 1;
+  for (int i = 0; i < n; i++) {
+    if (!a[i].format) {
+      binary = 0;
+    }
+    if (!attrs[i].name) {
+      a[i].name = r->empty;
+      continue;
+    }
+    size_t size = strlen(attrs[i].name) + 1;
+    a[i].name = PQresultAlloc(r, size);
+    if (!a[i].name) {
+      return 0;
+    }
+    memcpy(a[i].name, attrs[i].name, size);
+  }
+  r->attrs = a;
+  r->fields = n;
+  r->binary = binary;
+  return 1;
+}
+
+static inline int PQnfields(const PGresult *r) {
+  return r ? r->fields : 0;
+}
+
+static inline int PQntuples(const PGresult *r) {
+  return r ? r->count : 0;
+}
+
+static inline int PQbinaryTuples(const PGresult *r) {
+  return r ? r->binary : 0;
+}
+
+static inline int pq_valid_field(const PGresult *r, int f) {
+  return r && f >= 0 && f < r->fields;
+}
+
+static inline char *PQfname(const PGresult *r, int f) {
+  return pq_valid_field(r, f) ? r->attrs[f].name : 0;
+}
+
+static inline Oid PQftable(const PGresult *r, int f) {
+  return pq_valid_field(r, f) ? r->attrs[f].tableid : 0;
+}
+
+static inline int PQftablecol(const PGresult *r, int f) {
+  return pq_valid_field(r, f) ? r->attrs[f].columnid : 0;
+}
+
+static inline int PQfformat(const PGresult *r, int f) {
+  return pq_valid_field(r, f) ? r->attrs[f].format : 0;
+}
+
+static inline Oid PQftype(const PGresult *r, int f) {
+  return pq_valid_field(r, f) ? r->attrs[f].typid : 0;
+}
+
+static inline int PQfsize(const PGresult *r, int f) {
+  return pq_valid_field(r, f) ? r->attrs[f].typlen : 0;
+}
+
+static inline int PQfmod(const PGresult *r, int f) {
+  return pq_valid_field(r, f) ? r->attrs[f].atttypmod : 0;
+}
+
+static inline int PQfnumber(const PGresult *r, const char *name) {
+  if (!r || !name || !*name) {
+    return -1;
+  }
+  for (int i = 0; i < r->fields; i++) {
+    const char *s = name, *field = r->attrs[i].name;
+    int quoted = 0, match = 1;
+    while (*s) {
+      char c = *s++;
+      if (c == '"') {
+        if (quoted && *s == '"') {
+          s++;
+        } else {
+          quoted = !quoted;
+          continue;
+        }
+      } else if (!quoted && c >= 'A' && c <= 'Z') {
+        c += 'a' - 'A';
+      }
+      if (*field != c) {
+        match = 0;
+        break;
+      }
+      field++;
+    }
+    if (match && !*field) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+static inline int pq_append_row(PGresult *r) {
+  if (r->count == r->capacity) {
+    if (r->capacity > INT_MAX / 2) {
+      return 0;
+    }
+    int cap = r->capacity ? r->capacity * 2 : 8;
+    if ((size_t)cap > ((size_t)-1 - r->bytes) / sizeof(pq_cell *)) {
+      return 0;
+    }
+    pq_cell **rows = realloc(r->rows, cap * sizeof(pq_cell *));
+    if (!rows) {
+      return 0;
+    }
+    r->rows = rows;
+    r->bytes += (cap - r->capacity) * sizeof(pq_cell *);
+    r->capacity = cap;
+  }
+  pq_cell *row = PQresultAlloc(r, r->fields * sizeof(pq_cell));
+  if (!row) {
+    return 0;
+  }
+  for (int i = 0; i < r->fields; i++) {
+    row[i].value = r->empty;
+    row[i].len = -1;
+  }
+  r->rows[r->count++] = row;
+  return 1;
+}
+
+static inline int PQsetvalue(PGresult *r, int t, int f, char *value, int len) {
+  if (!pq_valid_field(r, f) || t < 0 || t > r->count) {
+    return 0;
+  }
+  if (t == r->count && !pq_append_row(r)) {
+    return 0;
+  }
+  char *data = r->empty;
+  if (!value || len == -1) {
+    len = -1;
+  } else if (len <= 0) {
+    len = 0;
+  } else {
+    data = PQresultAlloc(r, (size_t)len + 1);
+    if (!data) {
+      return 0;
+    }
+    memcpy(data, value, len);
+    data[len] = 0;
+  }
+  pq_cell *cell = &r->rows[t][f];
+  cell->value = data;
+  cell->len = len;
+  return 1;
+}
+
+static inline const pq_cell *pq_get_cell(const PGresult *r, int t, int f) {
+  if (!pq_valid_field(r, f) || t < 0 || t >= r->count) {
+    return NULL;
+  }
+  return &r->rows[t][f];
+}
+
+static inline char *PQgetvalue(const PGresult *r, int t, int f) {
+  const pq_cell *c = pq_get_cell(r, t, f);
+  return c ? c->value : NULL;
+}
+
+static inline int PQgetlength(const PGresult *r, int t, int f) {
+  const pq_cell *c = pq_get_cell(r, t, f);
+  return c && c->len > 0 ? c->len : 0;
+}
+
+static inline int PQgetisnull(const PGresult *r, int t, int f) {
+  const pq_cell *c = pq_get_cell(r, t, f);
+  return !c || c->len == -1;
+}
+
+static inline PGresult *PQcopyResult(const PGresult *src, int flags) {
+  if (!src) {
+    return NULL;
+  }
+  PGresult *r = PQmakeEmptyPGresult(NULL, PGRES_TUPLES_OK);
+  if (!r) {
+    return NULL;
+  }
+  if ((flags & (PG_COPYRES_ATTRS | PG_COPYRES_TUPLES)) &&
+      !PQsetResultAttrs(r, src->fields, src->attrs)) {
+    PQclear(r);
+    return NULL;
+  }
+  if (flags & PG_COPYRES_TUPLES) {
+    for (int t = 0; t < src->count; t++) {
+      for (int f = 0; f < src->fields; f++) {
+        const pq_cell *c = &src->rows[t][f];
+        if (!PQsetvalue(r, t, f, c->value, c->len)) {
+          PQclear(r);
+          return NULL;
+        }
+      }
+    }
+  }
+  return r;
+}
 #endif
