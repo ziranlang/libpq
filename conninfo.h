@@ -1,6 +1,9 @@
 #ifndef ZIRAN_LIBPQ_CONNINFO_H
 #define ZIRAN_LIBPQ_CONNINFO_H
 #include <stdio.h>
+#include <pwd.h>
+#include <unistd.h>
+#include <sys/stat.h>
 #include <stdlib.h>
 #include <string.h>
 #include "../bytes/ziran_bytes.h"
@@ -151,6 +154,19 @@ static inline int pq_decode(char *out, const char *text, char **err) {
   return 1;
 }
 
+static inline int pq_set_option(PQconninfoOption *option, const char *value,
+                                char **err) {
+  size_t n = strlen(value) + 1;
+  char *copy = malloc(n);
+  if (!copy) {
+    return pq_info_oom(err);
+  }
+  memcpy(copy, value, n);
+  free(option->val);
+  option->val = copy;
+  return 1;
+}
+
 static inline int pq_store(PQconninfoOption *opts, const char *key, const char *value,
                            char **err, int query) {
   if (!strcmp(key, "requiressl")) {
@@ -162,15 +178,7 @@ static inline int pq_store(PQconninfoOption *opts, const char *key, const char *
   }
   for (int i = 0; opts[i].keyword; i++) {
     if (!strcmp(opts[i].keyword, key)) {
-      size_t n = strlen(value) + 1;
-      char *copy = malloc(n);
-      if (!copy) {
-        return pq_info_oom(err);
-      }
-      memcpy(copy, value, n);
-      free(opts[i].val);
-      opts[i].val = copy;
-      return 1;
+      return pq_set_option(&opts[i], value, err);
     }
   }
   return pq_info_error(
@@ -399,5 +407,146 @@ static inline PQconninfoOption *PQconninfoParse(const char *conninfo, char **err
     return NULL;
   }
   return options;
+}
+
+/* PQconndefaults has no diagnostic channel. A missing or malformed service
+ * stops the search but retains values already read from that section. */
+static inline int pq_service_file(PQconninfoOption *opts, const char *path,
+                                  const char *service) {
+  FILE *file = fopen(path, "r");
+  if (!file) {
+    return 1;
+  }
+  char buf[1024];
+  size_t n = strlen(service);
+  int found = 0;
+  while (fgets(buf, sizeof(buf), file)) {
+    size_t len = strlen(buf);
+    if (len >= sizeof(buf) - 1) {
+      found = 1;
+      break;
+    }
+    while (len && pq_space(buf[len - 1])) {
+      buf[--len] = 0;
+    }
+    char *line = buf;
+    while (pq_space(*line)) {
+      line++;
+    }
+    if (!*line || *line == '#') {
+      continue;
+    }
+    if (*line == '[') {
+      if (found) {
+        break;
+      }
+      found = !strncmp(line + 1, service, n) && line[n + 1] == ']';
+      continue;
+    }
+    if (!found) {
+      continue;
+    }
+    char *value = strchr(line, '=');
+    if (!value) {
+      break;
+    }
+    *value++ = 0;
+    if (!strcmp(line, "service")) {
+      break;
+    }
+    PQconninfoOption *o = opts;
+    while (o->keyword && strcmp(o->keyword, line)) {
+      o++;
+    }
+    if (!o->keyword) {
+      break;
+    }
+    if (!o->val && !pq_set_option(o, value, NULL)) {
+      fclose(file);
+      return -1;
+    }
+  }
+  fclose(file);
+  return found;
+}
+
+static inline int pq_service_defaults(PQconninfoOption *opts, const char *service) {
+  char path[1024];
+  struct stat info;
+  const char *file = getenv("PGSERVICEFILE");
+  if (file) {
+    snprintf(path, sizeof(path), "%s", file);
+  } else {
+    const char *home = getenv("HOME");
+    if (!home || !*home) {
+      struct passwd *pw = getpwuid(geteuid());
+      home = pw ? pw->pw_dir : NULL;
+    }
+    if (home) {
+      snprintf(path, sizeof(path), "%s/.pg_service.conf", home);
+      if (!stat(path, &info)) {
+        file = path;
+      }
+    }
+  }
+  if (file) {
+    int status = pq_service_file(opts, path, service);
+    if (status) {
+      return status;
+    }
+  }
+  const char *dir = getenv("PGSYSCONFDIR");
+  snprintf(path, sizeof(path), "%s/pg_service.conf",
+           dir ? dir : "/usr/local/pgsql/etc");
+  return pq_service_file(opts, path, service);
+}
+
+static inline PQconninfoOption *PQconndefaults(void) {
+  PQconninfoOption *opts = pq_options();
+  if (!opts) {
+    return NULL;
+  }
+  const char *service = getenv("PGSERVICE");
+  if (service && pq_service_defaults(opts, service) < 0) {
+    PQconninfoFree(opts);
+    return NULL;
+  }
+  PQconninfoOption *default_mode = NULL;
+  const char *root = NULL;
+  for (PQconninfoOption *o = opts; o->keyword; o++) {
+    if (!o->val) {
+      const char *value = o->envvar ? getenv(o->envvar) : NULL;
+      if (!value && !strcmp(o->keyword, "sslmode")) {
+        const char *legacy = getenv("PGREQUIRESSL");
+        if (legacy && *legacy == '1') {
+          value = "require";
+        } else {
+          default_mode = o;
+        }
+      }
+      if (!value) {
+        value = o->compiled;
+      }
+      if (!value && !strcmp(o->keyword, "user")) {
+        struct passwd *pw = getpwuid(geteuid());
+        if (pw) {
+          value = pw->pw_name;
+        }
+      }
+      if (value && !pq_set_option(o, value, NULL)) {
+        PQconninfoFree(opts);
+        return NULL;
+      }
+    }
+    if (!strcmp(o->keyword, "sslrootcert")) {
+      root = o->val;
+    }
+  }
+  if (default_mode && root && !strcmp(root, "system") &&
+      !pq_set_option(default_mode, "verify-full", NULL)) {
+    PQconninfoFree(opts);
+    return NULL;
+  }
+  return opts;
 }
 #endif

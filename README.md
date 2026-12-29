@@ -22,6 +22,14 @@ On success, release the table and its copied values with `PQconninfoFree`. Treat
 
 The parser adapts PostgreSQL 17.4 `fe-connect.c` under the PostgreSQL License, using the bytes module's `zx_hex_digit` after splitting URI components. The option metadata matches the reference build below, including its SSL and GSS defaults. Run `./ziran run modules/libpq/tests/conninfo.c` from the SDK.
 
+## Inspect client defaults in C99
+
+`PQconndefaults()` returns an independently owned option table. Release it with `PQconninfoFree`. Values from a `PGSERVICE` section take precedence over the corresponding environment variables, which take precedence over compiled defaults. Empty environment values count as set. When no user is specified, the client asks the runtime for the effective account. The table can contain sensitive values. Avoid logging it.
+
+Service lookup uses `PGSERVICEFILE` or the user’s `.pg_service.conf`, then `pg_service.conf` in `PGSYSCONFDIR` or the reference build’s `/usr/local/pgsql/etc`. ZX reads files in its image filesystem. As in PostgreSQL 17.4 `fe-connect.c`, a service syntax error stops file processing and preserves preceding entries. No connection is made. `PQlibVersion()` reports the compatibility version `170004` following `fe-misc.c`.
+
+Run `tests/defaults.sh /absolute/path/to/postgresql-17.4` to compare all option values with the pinned library in isolated environments. The fixture checks the implicit user against each runtime’s effective account before comparing the remaining values.
+
 ## Construct results in C99
 
 Create a `PGresult` with `PQmakeEmptyPGresult(NULL, status)` and supply `PGresAttDesc` columns once with `PQsetResultAttrs`. `PQsetvalue` copies exactly the specified bytes. Write at row `PQntuples(result)` to append a row with all other columns initially NULL. Check each setter for failure. A NULL pointer or length −1 stores SQL NULL. Use `PQgetisnull` to distinguish it from a zero-length value and `PQgetlength` for binary data.

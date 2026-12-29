@@ -2,6 +2,14 @@
 #include <stdio.h>
 
 int main(void) {
+  if (PQlibVersion() != 170004) {
+    return 4;
+  }
+  PQconninfoOption *defaults = PQconndefaults();
+  if (!defaults) {
+    return 5;
+  }
+  PQconninfoFree(defaults);
   const unsigned char data[] = {0, 39, 92, 255};
   size_t n;
   unsigned char *p = PQescapeBytea(data, 4, &n);

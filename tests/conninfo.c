@@ -20,9 +20,16 @@ static char *value(PQconninfoOption *opts, const char *key) {
 }
 
 int main(void) {
-#ifdef REFERENCE
   CHECK(PQlibVersion() == 170004);
-#endif
+  PQconninfoOption *defaults = PQconndefaults();
+  PQconninfoOption *other = PQconndefaults();
+  CHECK(defaults && other && defaults != other);
+  char *port = value(defaults, "port");
+  char *second = value(other, "port");
+  CHECK(port && second && port != second && !strcmp(port, second));
+  PQconninfoFree(defaults);
+  CHECK(value(other, "sslmode") && value(other, "options"));
+  PQconninfoFree(other);
   char input[] = "host=first host='two words' user=a\\ b dbname='a\\'b' service=unused";
   char *error = input;
   PQconninfoOption *a = PQconninfoParse(input, &error);

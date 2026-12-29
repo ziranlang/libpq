@@ -5,6 +5,10 @@
 #include "../bytes/ziran_bytes.h"
 #include "conninfo.h"
 
+static inline int PQlibVersion(void) {
+  return 170004;
+}
+
 /* Connection-free libpq uses octal and doubles SQL backslashes. */
 static inline unsigned char *PQescapeBytea(const unsigned char *src, size_t n,
                                            size_t *length) {

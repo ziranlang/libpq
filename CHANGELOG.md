@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- Inspect PostgreSQL connection defaults from service files, environment settings and the effective account in C99.
 - Print PostgreSQL results as text, expanded records or HTML tables from C99.
 - Register C99 result callbacks and track instance data across creation, copying and cleanup.
 - Look up PostgreSQL encodings, measure display width and escape SQL string content offline in C99 and managed ZX.
