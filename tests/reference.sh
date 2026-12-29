@@ -1,0 +1,12 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+pg=${1:?Pass the absolute path to a built PostgreSQL 17.4 source tree}/src
+lib=$pg/interfaces/libpq
+work=$(mktemp -d "$TMPDIR/libpq-test.XXXXXXXX")
+trap 'rm -rf "$work"' EXIT
+cc -std=c99 -DREFERENCE -I"$lib" -I"$pg/include" tests/reference.c -L"$lib" -Wl,-rpath,"$lib" -lpq -o "$work/reference"
+cc -std=c99 -Wall -Wextra -Werror -I. tests/reference.c -o "$work/module"
+"$work/reference" > "$work/expected"
+"$work/module" > "$work/actual"
+cmp "$work/expected" "$work/actual"
