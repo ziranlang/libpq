@@ -4,6 +4,7 @@
 #include <string.h>
 #include "../bytes/ziran_bytes.h"
 #include "conninfo.h"
+#include "pqexpbuffer.h"
 
 static inline int PQlibVersion(void) {
   return 170004;

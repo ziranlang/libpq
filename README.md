@@ -4,6 +4,25 @@ Include `<libpq-fe.h>` in a Ziran C99 client. `PQescapeBytea` returns SQL litera
 
 Import `libpq.c` for managed values. Pass byte arrays to escape, strings to decode, and UTF-8 strings with a PostgreSQL encoding ID to measure (6 for UTF-8). The adapter releases buffers and returns null on invalid argument types or allocation failure. Use C for raw non-UTF-8 input. This package opens no database connections and executes no queries.
 
+## Expandable buffers in C99
+
+`<libpq-fe.h>` and `<pqexpbuffer.h>` expose the PostgreSQL 17.4 buffer API. Pair `createPQExpBuffer` with `destroyPQExpBuffer` for a heap object. For a caller-owned `PQExpBufferData`, pair `initPQExpBuffer` with `termPQExpBuffer`.
+
+```c
+PQExpBufferData b;
+initPQExpBuffer(&b);
+appendPQExpBuffer(&b, "item %d", 7);
+appendBinaryPQExpBuffer(&b, "a\0b", 3);
+if (!PQExpBufferDataBroken(b)) {
+  fwrite(b.data, 1, b.len, stdout);
+}
+termPQExpBuffer(&b);
+```
+
+`len` excludes the final NUL. Growth can move `data`. An allocation, size or format failure leaves a broken buffer with zero capacity and a readable empty string. `resetPQExpBuffer` and `printfPQExpBuffer` can reinitialize it. `appendPQExpBufferVA` returns false when the caller should retry with a fresh argument list and the original `errno`. On true, check `PQExpBufferBroken` for failure.
+
+The implementation adapts `pqexpbuffer.c` and `pqexpbuffer.h` under the PostgreSQL License. It uses C99 memory and formatting operations with PostgreSQL’s capacity and retry rules. Conversions depend on the runtime’s `vsnprintf`, with `%m` expanded from `strerror`. `tests/buffer.sh /absolute/path/to/postgresql-17.4` runs the same client against the upstream buffer object, native C99 and ZX.
+
 ## Encodings and string escaping
 
 `pg_char_to_encoding("UTF-8")` returns 6. `pg_encoding_to_char(6)` returns the static name `UTF8`. Unknown names return −1 and unknown IDs return an empty string. `pg_valid_server_encoding` returns the ID or −1, while `pg_valid_server_encoding_id` returns 1 or 0. For example, SJIS (35) is client-only. `PQenv2encoding()` reads `PGCLIENTENCODING` and returns SQL_ASCII (0) for an unset, empty or unknown value.

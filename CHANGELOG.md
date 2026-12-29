@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- Build and reuse expandable PostgreSQL text and binary buffers in C99.
 - Inspect PostgreSQL connection defaults from service files, environment settings and the effective account in C99.
 - Print PostgreSQL results as text, expanded records or HTML tables from C99.
 - Register C99 result callbacks and track instance data across creation, copying and cleanup.

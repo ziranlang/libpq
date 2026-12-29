@@ -26,3 +26,4 @@ for name in '' UTF-8 windows-932 bogus; do
 done
 tests/print.sh "$1"
 tests/defaults.sh "$1"
+tests/buffer.sh "$1"
