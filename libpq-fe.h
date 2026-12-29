@@ -188,7 +188,41 @@ typedef struct {
   int len;
 } pq_cell;
 
+#define PG_DIAG_SEVERITY 'S'
+#define PG_DIAG_SEVERITY_NONLOCALIZED 'V'
+#define PG_DIAG_SQLSTATE 'C'
+#define PG_DIAG_MESSAGE_PRIMARY 'M'
+#define PG_DIAG_MESSAGE_DETAIL 'D'
+#define PG_DIAG_MESSAGE_HINT 'H'
+#define PG_DIAG_STATEMENT_POSITION 'P'
+#define PG_DIAG_INTERNAL_POSITION 'p'
+#define PG_DIAG_INTERNAL_QUERY 'q'
+#define PG_DIAG_CONTEXT 'W'
+#define PG_DIAG_SCHEMA_NAME 's'
+#define PG_DIAG_TABLE_NAME 't'
+#define PG_DIAG_COLUMN_NAME 'c'
+#define PG_DIAG_DATATYPE_NAME 'd'
+#define PG_DIAG_CONSTRAINT_NAME 'n'
+#define PG_DIAG_SOURCE_FILE 'F'
+#define PG_DIAG_SOURCE_LINE 'L'
+#define PG_DIAG_SOURCE_FUNCTION 'R'
+
+typedef struct {
+  Oid typid;
+} PGresParamDesc;
+
+typedef struct pgMessageField {
+  struct pgMessageField *next;
+  char code;
+  char contents[];
+} PGMessageField;
+
 typedef struct pg_result {
+  char cmdStatus[64];
+  int numParameters;
+  PGresParamDesc *paramDescs;
+  char *errMsg;
+  PGMessageField *errFields;
   ExecStatusType status;
   int fields, count, capacity, binary;
   PGresAttDesc *attrs;
@@ -212,6 +246,90 @@ static inline PGresult *PQmakeEmptyPGresult(PGconn *conn, ExecStatusType status)
 
 static inline ExecStatusType PQresultStatus(const PGresult *r) {
   return r ? r->status : PGRES_FATAL_ERROR;
+}
+
+static inline char *PQresultErrorMessage(const PGresult *r) {
+  return r && r->errMsg ? r->errMsg : "";
+}
+
+static inline char *PQresultErrorField(const PGresult *r, int code) {
+  for (PGMessageField *field = r ? r->errFields : NULL; field; field = field->next) {
+    if (field->code == code) {
+      return field->contents;
+    }
+  }
+  return NULL;
+}
+
+static inline int PQnparams(const PGresult *r) {
+  return r ? r->numParameters : 0;
+}
+
+static inline Oid PQparamtype(const PGresult *r, int index) {
+  if (!r || index < 0 || index >= r->numParameters || !r->paramDescs) {
+    return InvalidOid;
+  }
+  return r->paramDescs[index].typid;
+}
+
+static inline char *PQcmdStatus(PGresult *r) {
+  return r ? r->cmdStatus : NULL;
+}
+
+static inline int pq_decimal(char c) {
+  return c >= '0' && c <= '9';
+}
+
+static inline char *PQoidStatus(const PGresult *r) {
+  static char oid[24];
+  if (!r || strncmp(r->cmdStatus, "INSERT ", 7)) {
+    return "";
+  }
+  size_t n = 0;
+  while (n < sizeof(oid) - 1 && pq_decimal(r->cmdStatus[7 + n])) {
+    oid[n] = r->cmdStatus[7 + n];
+    n++;
+  }
+  oid[n] = 0;
+  return oid;
+}
+
+static inline Oid PQoidValue(const PGresult *r) {
+  if (!r || strncmp(r->cmdStatus, "INSERT ", 7) || !pq_decimal(r->cmdStatus[7])) {
+    return InvalidOid;
+  }
+  char *end;
+  unsigned long oid = strtoul(r->cmdStatus + 7, &end, 10);
+  return *end == ' ' || !*end ? (Oid)oid : InvalidOid;
+}
+
+static inline char *PQcmdTuples(PGresult *r) {
+  if (!r) {
+    return "";
+  }
+  char *p = r->cmdStatus;
+  if (!strncmp(p, "INSERT ", 7)) {
+    p = strchr(p + 7, ' ');
+    if (!p) {
+      return "";
+    }
+    p++;
+  } else if (!strncmp(p, "SELECT ", 7) || !strncmp(p, "DELETE ", 7) ||
+             !strncmp(p, "UPDATE ", 7)) {
+    p += 7;
+  } else if (!strncmp(p, "FETCH ", 6) || !strncmp(p, "MERGE ", 6)) {
+    p += 6;
+  } else if (!strncmp(p, "MOVE ", 5) || !strncmp(p, "COPY ", 5)) {
+    p += 5;
+  } else {
+    return "";
+  }
+  for (char *digit = p; *digit; digit++) {
+    if (!pq_decimal(*digit)) {
+      return "";
+    }
+  }
+  return p;
 }
 
 static inline char *PQresStatus(ExecStatusType status) {
@@ -490,6 +608,7 @@ static inline PGresult *PQcopyResult(const PGresult *src, int flags) {
   if (!r) {
     return NULL;
   }
+  strcpy(r->cmdStatus, src->cmdStatus);
   if ((flags & (PG_COPYRES_ATTRS | PG_COPYRES_TUPLES)) &&
       !PQsetResultAttrs(r, src->fields, src->attrs)) {
     PQclear(r);

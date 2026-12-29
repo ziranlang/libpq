@@ -1,4 +1,11 @@
+#ifdef REFERENCE
+#include <postgres_fe.h>
+#endif
 #include <libpq-fe.h>
+#ifdef REFERENCE
+#include <libpq-int.h>
+#undef printf
+#endif
 #include <stdio.h>
 #include <string.h>
 
@@ -14,6 +21,68 @@ int main(void) {
 #ifdef REFERENCE
   CHECK(PQlibVersion() == 170004);
 #endif
+  CHECK(!PQcmdStatus(NULL) && !*PQcmdTuples(NULL));
+  CHECK(!*PQoidStatus(NULL) && PQoidValue(NULL) == InvalidOid);
+  CHECK(!PQnparams(NULL) && PQparamtype(NULL, 0) == InvalidOid);
+  CHECK(!*PQresultErrorMessage(NULL) && !PQresultErrorField(NULL, PG_DIAG_SQLSTATE));
+  PGresult *meta = PQmakeEmptyPGresult(NULL, PGRES_COMMAND_OK);
+  CHECK(meta && !*PQcmdStatus(meta) && !*PQcmdTuples(meta));
+  CHECK(!PQnparams(meta) && !*PQresultErrorMessage(meta));
+
+  /* Only the protocol normally supplies these fields. Seed both implementations
+     directly, then read and copy the result through the public interfaces. */
+  const char *tags[] = {"SELECT 12", "UPDATE 12", "DELETE 12", "FETCH 12",
+                        "MERGE 12",  "MOVE 12",   "COPY 12"};
+  for (int i = 0; i < 7; i++) {
+    strcpy(meta->cmdStatus, tags[i]);
+    CHECK(!strcmp(PQcmdTuples(meta), "12") && !*PQoidStatus(meta));
+  }
+  strcpy(meta->cmdStatus, "UPDATE 4x");
+  CHECK(!*PQcmdTuples(meta));
+  strcpy(meta->cmdStatus, "INSERT 42x 0");
+  CHECK(!strcmp(PQoidStatus(meta), "42") && PQoidValue(meta) == InvalidOid);
+  strcpy(meta->cmdStatus, "INSERT 4294967295 001");
+  PGresult *tag = PQcopyResult(meta, 0);
+  PQclear(meta);
+  CHECK(tag && !strcmp(PQcmdStatus(tag), "INSERT 4294967295 001"));
+  CHECK(!strcmp(PQcmdTuples(tag), "001") && PQoidValue(tag) == (Oid)-1);
+  CHECK(!strcmp(PQoidStatus(tag), "4294967295"));
+  tag->paramDescs = PQresultAlloc(tag, 2 * sizeof(PGresParamDesc));
+  CHECK(tag->paramDescs);
+  tag->numParameters = 2;
+  tag->paramDescs[0].typid = 23;
+  tag->paramDescs[1].typid = 17;
+  CHECK(PQnparams(tag) == 2 && PQparamtype(tag, 0) == 23 && PQparamtype(tag, 1) == 17);
+  CHECK(!PQparamtype(tag, -1) && !PQparamtype(tag, 2));
+  meta = PQcopyResult(tag, PG_COPYRES_ATTRS);
+  CHECK(meta && !PQnparams(meta));
+  PQclear(tag);
+  PQclear(meta);
+
+  PGresult *error = PQmakeEmptyPGresult(NULL, PGRES_FATAL_ERROR);
+  CHECK(error && !*PQresultErrorMessage(error));
+  error->errMsg = PQresultAlloc(error, 16);
+  PGMessageField *state = PQresultAlloc(error, sizeof(PGMessageField) + 6);
+  PGMessageField *msg = PQresultAlloc(error, sizeof(PGMessageField) + 8);
+  CHECK(error->errMsg && state && msg);
+  strcpy(error->errMsg, "ERROR: missing\n");
+  error->errFields = msg;
+  msg->next = state;
+  msg->code = PG_DIAG_MESSAGE_PRIMARY;
+  strcpy(msg->contents, "missing");
+  state->next = NULL;
+  state->code = PG_DIAG_SQLSTATE;
+  strcpy(state->contents, "42P01");
+  CHECK(!strcmp(PQresultErrorMessage(error), "ERROR: missing\n"));
+  CHECK(!strcmp(PQresultErrorField(error, PG_DIAG_MESSAGE_PRIMARY), "missing"));
+  CHECK(!strcmp(PQresultErrorField(error, PG_DIAG_SQLSTATE), "42P01"));
+  CHECK(!PQresultErrorField(error, PG_DIAG_MESSAGE_HINT));
+  meta = PQcopyResult(error, PG_COPYRES_TUPLES);
+  CHECK(meta && !*PQresultErrorMessage(meta) &&
+        !PQresultErrorField(meta, PG_DIAG_SQLSTATE));
+  PQclear(meta);
+  PQclear(error);
+
   char name[] = "id";
   char bytes[] = {1, 0, 3};
   PGresAttDesc attrs[] = {{name, 42, 3, 0, 23, 4, -1},

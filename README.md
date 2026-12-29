@@ -18,6 +18,10 @@ Create a `PGresult` with `PQmakeEmptyPGresult(NULL, status)` and supply `PGresAt
 
 The result owns names, values and `PQresultAlloc` storage until `PQclear`. `PQcopyResult` with `PG_COPYRES_TUPLES` makes an independent copy including metadata. `PQresultMemorySize` counts this implementation's allocations. Only connection-free results are supported. No server, connection hooks or events are involved.
 
+`PQcmdStatus` returns the command tag. `PQcmdTuples` reads the affected count from that tag, independently of `PQntuples`. `PQoidStatus` and `PQoidValue` read the OID from an INSERT tag. `PQnparams` and `PQparamtype` describe prepared statement parameters. `PQresultErrorMessage` and `PQresultErrorField` expose diagnostics. Hand-built results start with an empty tag and no parameters or diagnostics. Copies retain the tag even with zero flags and omit parameters and diagnostics.
+
+The accessors follow PostgreSQL 17.4 `fe-exec.c` and `postgres_ext.h`. The fixture uses `libpq-int.h` in the reference build to populate metadata normally supplied by the wire protocol. Applications should treat `PGresult` as opaque.
+
 Run `./ziran run modules/libpq/tests/results.c` from the SDK. The reference script runs the same checks against upstream 17.4 and the portable header.
 
 ## Reuse and verification
