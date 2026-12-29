@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- Register C99 result callbacks and track instance data across creation, copying and cleanup.
 - Look up PostgreSQL encodings, measure display width and escape SQL string content offline in C99 and managed ZX.
 - Read command tags, affected row counts, INSERT OIDs, parameter types and error fields from C99 results.
 - Parse PostgreSQL URI and keyword connection strings offline with PQconninfoParse and PQconninfoFree.

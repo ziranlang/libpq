@@ -5,6 +5,6 @@
   "description": "PostgreSQL C99 connection string parsing, results, field metadata, escaping, encoding names and character widths.",
   "entries": {"libpq": {"source": "libpq.c", "kind": "library"}},
   "dependencies": {"ziran/bytes": "c4f58ca2c8ae17dc8f2f0b802d8868a25685c79c"},
-  "hosts": {"include": ["libpq-fe.h", "conninfo.h", "encoding.h"]},
+  "hosts": {"include": ["libpq-fe.h", "libpq-events.h", "conninfo.h", "encoding.h"]},
   "assets": ["LICENSE"]
 }

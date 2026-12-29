@@ -2,7 +2,7 @@
 
 Include `<libpq-fe.h>` in a Ziran C99 client. `PQescapeBytea` returns SQL literal content using libpq's initial connection-free settings. Its length includes the terminator. `PQunescapeBytea` decodes server output (hex or escape format) and reports the binary length. Free either buffer with `PQfreemem`. SQL parsing removes a quoting layer, so the functions are not direct inverses. `PQmblen` predicts the first character's byte count and `PQmblenBounded` stops at NUL. Neither validates encoding.
 
-Import `libpq.c` for managed values. Pass byte arrays to escape, strings to decode, and UTF-8 strings with a PostgreSQL encoding ID to measure (6 for UTF-8). The adapter releases buffers and returns null on invalid argument types or allocation failure. Use C for raw non-UTF-8 input. This package has no connection or query API.
+Import `libpq.c` for managed values. Pass byte arrays to escape, strings to decode, and UTF-8 strings with a PostgreSQL encoding ID to measure (6 for UTF-8). The adapter releases buffers and returns null on invalid argument types or allocation failure. Use C for raw non-UTF-8 input. This package opens no database connections and executes no queries.
 
 ## Encodings and string escaping
 
@@ -26,13 +26,21 @@ The parser adapts PostgreSQL 17.4 `fe-connect.c` under the PostgreSQL License, u
 
 Create a `PGresult` with `PQmakeEmptyPGresult(NULL, status)` and supply `PGresAttDesc` columns once with `PQsetResultAttrs`. `PQsetvalue` copies exactly the specified bytes. Write at row `PQntuples(result)` to append a row with all other columns initially NULL. Check each setter for failure. A NULL pointer or length −1 stores SQL NULL. Use `PQgetisnull` to distinguish it from a zero-length value and `PQgetlength` for binary data.
 
-The result owns names, values and `PQresultAlloc` storage until `PQclear`. `PQcopyResult` with `PG_COPYRES_TUPLES` makes an independent copy including metadata. `PQresultMemorySize` counts this implementation's allocations. Only connection-free results are supported. No server, connection hooks or events are involved.
+The result owns names, values and `PQresultAlloc` storage until `PQclear`. `PQcopyResult` with `PG_COPYRES_TUPLES` makes an independent copy including metadata. `PQresultMemorySize` counts this implementation's allocations.
 
 `PQcmdStatus` returns the command tag. `PQcmdTuples` reads the affected count from that tag, independently of `PQntuples`. `PQoidStatus` and `PQoidValue` read the OID from an INSERT tag. `PQnparams` and `PQparamtype` describe prepared statement parameters. `PQresultErrorMessage` and `PQresultErrorField` expose diagnostics. Hand-built results start with an empty tag and no parameters or diagnostics. Copies retain the tag even with zero flags and omit parameters and diagnostics.
 
 The accessors follow PostgreSQL 17.4 `fe-exec.c` and `postgres_ext.h`. The fixture uses `libpq-int.h` in the reference build to populate metadata normally supplied by the wire protocol. Applications should treat `PGresult` as opaque.
 
 Run `./ziran run modules/libpq/tests/results.c` from the SDK. The reference script runs the same checks against upstream 17.4 and the portable header.
+
+## Result events in C99
+
+Include `<libpq-fe.h>` on ZX. It also exposes the event API from `libpq-events.h`. Use the module-specific `PGconn *ctx = pq_event_context()` to own registrations offline. Check for NULL, register each callback once with `PQregisterEventProc`, and pass `ctx` to `PQmakeEmptyPGresult`. After filling the result, call `PQfireResultCreateEvents(ctx, result)`. A retry calls only handlers that have yet to succeed.
+
+`PQsetInstanceData` and `PQinstanceData` store and retrieve a pointer per registered callback on the context. `PQresultSetInstanceData` and `PQresultInstanceData` do the same on a result. The application owns these pointers. `PG_COPYRES_EVENTS` copies registrations and calls initialized handlers with `PGEVT_RESULTCOPY` after copying any requested tuples. Each handler sets its own destination data. `PQclear` fires destruction callbacks only for successfully initialized handlers. `PQfinish(ctx)` releases the context independently. Keep callback pass-through data valid until all results and the context are released.
+
+The implementation follows PostgreSQL 17.4 `libpq-events.c` and `fe-exec.c` under the PostgreSQL License. No transport or connection reset is implemented. The reference fixture obtains a native `PGconn` with an invalid option that fails before network access.
 
 ## Reuse and verification
 

@@ -150,6 +150,58 @@ static inline int PQmblenBounded(const char *s, int encoding) {
 typedef unsigned int Oid;
 #define InvalidOid ((Oid)0)
 typedef struct pg_conn PGconn;
+typedef struct pg_result PGresult;
+
+/* PostgreSQL 17.4 libpq-events.h and libpq-events.c. */
+typedef enum {
+  PGEVT_REGISTER,
+  PGEVT_CONNRESET,
+  PGEVT_CONNDESTROY,
+  PGEVT_RESULTCREATE,
+  PGEVT_RESULTCOPY,
+  PGEVT_RESULTDESTROY
+} PGEventId;
+
+typedef struct {
+  PGconn *conn;
+} PGEventRegister;
+
+typedef struct {
+  PGconn *conn;
+} PGEventConnReset;
+
+typedef struct {
+  PGconn *conn;
+} PGEventConnDestroy;
+
+typedef struct {
+  PGconn *conn;
+  PGresult *result;
+} PGEventResultCreate;
+
+typedef struct {
+  const PGresult *src;
+  PGresult *dest;
+} PGEventResultCopy;
+
+typedef struct {
+  PGresult *result;
+} PGEventResultDestroy;
+
+typedef int (*PGEventProc)(PGEventId, void *, void *);
+
+typedef struct pq_event {
+  struct pq_event *next;
+  PGEventProc proc;
+  void *pass;
+  void *data;
+  int initialized;
+  char name[];
+} pq_event;
+
+struct pg_conn {
+  pq_event *events;
+};
 
 typedef enum {
   PGRES_EMPTY_QUERY,
@@ -219,7 +271,8 @@ typedef struct pgMessageField {
   char contents[];
 } PGMessageField;
 
-typedef struct pg_result {
+struct pg_result {
+  pq_event *events;
   char cmdStatus[64];
   int numParameters;
   PGresParamDesc *paramDescs;
@@ -232,19 +285,7 @@ typedef struct pg_result {
   pq_block *blocks;
   size_t bytes;
   char empty[1];
-} PGresult;
-
-static inline PGresult *PQmakeEmptyPGresult(PGconn *conn, ExecStatusType status) {
-  if (conn) {
-    return NULL;
-  }
-  PGresult *r = calloc(1, sizeof(PGresult));
-  if (r) {
-    r->status = status;
-    r->bytes = sizeof(PGresult);
-  }
-  return r;
-}
+};
 
 static inline ExecStatusType PQresultStatus(const PGresult *r) {
   return r ? r->status : PGRES_FATAL_ERROR;
@@ -402,6 +443,12 @@ static inline void PQclear(PGresult *r) {
   if (!r) {
     return;
   }
+  for (pq_event *e = r->events; e; e = e->next) {
+    if (e->initialized) {
+      PGEventResultDestroy info = {r};
+      e->proc(PGEVT_RESULTDESTROY, &info, e->pass);
+    }
+  }
   while (r->blocks) {
     pq_block *b = r->blocks;
     r->blocks = b->next;
@@ -410,6 +457,41 @@ static inline void PQclear(PGresult *r) {
   }
   free(r->rows);
   free(r);
+}
+
+/* Snapshot the registrations before dispatch. Instance data belongs to each
+   individual result and is established by the callback. */
+static inline int pq_snapshot_events(PGresult *r, const pq_event *src) {
+  pq_event **tail = &r->events;
+  for (; src; src = src->next) {
+    size_t size = sizeof(pq_event) + strlen(src->name) + 1;
+    pq_event *e = PQresultAlloc(r, size);
+    if (!e) {
+      return 0;
+    }
+    e->next = NULL;
+    e->proc = src->proc;
+    e->pass = src->pass;
+    e->data = NULL;
+    e->initialized = 0;
+    strcpy(e->name, src->name);
+    *tail = e;
+    tail = &e->next;
+  }
+  return 1;
+}
+
+static inline PGresult *PQmakeEmptyPGresult(PGconn *conn, ExecStatusType status) {
+  PGresult *r = calloc(1, sizeof(PGresult));
+  if (r) {
+    r->status = status;
+    r->bytes = sizeof(PGresult);
+    if (conn && !pq_snapshot_events(r, conn->events)) {
+      PQclear(r);
+      return NULL;
+    }
+  }
+  return r;
 }
 
 static inline int PQsetResultAttrs(PGresult *r, int n, PGresAttDesc *attrs) {
@@ -627,6 +709,38 @@ static inline PGresult *PQcopyResult(const PGresult *src, int flags) {
       }
     }
   }
+  if (flags & PG_COPYRES_EVENTS) {
+    if (!pq_snapshot_events(r, src->events)) {
+      PQclear(r);
+      return NULL;
+    }
+    const pq_event *source = src->events;
+    for (pq_event *e = r->events; e; e = e->next) {
+      if (source->initialized) {
+        PGEventResultCopy info = {src, r};
+        e->initialized = e->proc(PGEVT_RESULTCOPY, &info, e->pass) != 0;
+      }
+      source = source->next;
+    }
+  }
   return r;
 }
+
+static inline void PQfinish(PGconn *conn) {
+  if (!conn) {
+    return;
+  }
+  for (pq_event *e = conn->events; e; e = e->next) {
+    PGEventConnDestroy info = {conn};
+    e->proc(PGEVT_CONNDESTROY, &info, e->pass);
+  }
+  while (conn->events) {
+    pq_event *e = conn->events;
+    conn->events = e->next;
+    free(e);
+  }
+  free(conn);
+}
+
+#include "libpq-events.h"
 #endif

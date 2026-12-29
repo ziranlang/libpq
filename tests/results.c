@@ -3,6 +3,7 @@
 #endif
 #include <libpq-fe.h>
 #ifdef REFERENCE
+#include <libpq-events.h>
 #include <libpq-int.h>
 #undef printf
 #endif
@@ -17,10 +18,124 @@
     }                                                                                  \
   } while (0)
 
+typedef struct {
+  int registered, created, copied, destroyed, finished, errors;
+  int reject_register, reject_create, reject_copy;
+} EventCounts;
+
+static int observe(PGEventId id, void *info, void *pass) {
+  EventCounts *counts = pass;
+  if (id == PGEVT_REGISTER) {
+    PGEventRegister *ev = info;
+    counts->registered++;
+    return PQsetInstanceData(ev->conn, observe, counts) && !counts->reject_register;
+  }
+  if (id == PGEVT_RESULTCREATE) {
+    PGEventResultCreate *ev = info;
+    counts->created++;
+    if (ev->conn && PQinstanceData(ev->conn, observe) != counts) {
+      counts->errors++;
+    }
+    return !counts->reject_create &&
+           PQresultSetInstanceData(ev->result, observe, ev->result);
+  }
+  if (id == PGEVT_RESULTCOPY) {
+    PGEventResultCopy *ev = info;
+    counts->copied++;
+    if (PQresultInstanceData(ev->src, observe) != ev->src ||
+        PQresultInstanceData(ev->dest, observe) || PQntuples(ev->dest) != 1) {
+      counts->errors++;
+    }
+    return !counts->reject_copy && PQresultSetInstanceData(ev->dest, observe, ev->dest);
+  }
+  if (id == PGEVT_RESULTDESTROY) {
+    PGEventResultDestroy *ev = info;
+    counts->destroyed++;
+    if (PQresultInstanceData(ev->result, observe) != ev->result) {
+      counts->errors++;
+    }
+  }
+  if (id == PGEVT_CONNDESTROY) {
+    PGEventConnDestroy *ev = info;
+    counts->finished++;
+    if (PQinstanceData(ev->conn, observe) != counts) {
+      counts->errors++;
+    }
+  }
+  return 1;
+}
+
+static int second(PGEventId id, void *info, void *pass) {
+  int *calls = pass;
+  (void)info;
+  calls[id]++;
+  return 1;
+}
+
+static int check_events(void) {
+#ifdef REFERENCE
+  /* Invalid option stops libpq before any network access. */
+  PGconn *conn = PQconnectStart("invalid_event_option=1");
+  CHECK(conn && PQstatus(conn) == CONNECTION_BAD);
+#else
+  PGconn *conn = pq_event_context();
+  CHECK(conn);
+#endif
+  EventCounts counts = {0};
+  int calls[6] = {0};
+  CHECK(!PQfireResultCreateEvents(conn, NULL));
+  CHECK(!PQregisterEventProc(conn, observe, "", &counts));
+  counts.reject_register = 1;
+  CHECK(!PQregisterEventProc(conn, observe, "test", &counts));
+  CHECK(!PQinstanceData(conn, observe) && !PQsetInstanceData(conn, observe, NULL));
+  counts.reject_register = 0;
+  CHECK(PQregisterEventProc(conn, observe, "test", &counts));
+  CHECK(!PQregisterEventProc(conn, observe, "duplicate", &counts));
+  CHECK(counts.registered == 2 && PQinstanceData(conn, observe) == &counts);
+  PGresult *early = PQmakeEmptyPGresult(conn, PGRES_COMMAND_OK);
+  CHECK(early && PQregisterEventProc(conn, second, "test", calls));
+  CHECK(!PQresultSetInstanceData(early, second, calls));
+  PQclear(early);
+  PGresult *r = PQmakeEmptyPGresult(conn, PGRES_TUPLES_OK);
+  PGresAttDesc attr = {"x", 0, 0, 0, 25, -1, -1};
+  CHECK(r && PQsetResultAttrs(r, 1, &attr) && PQsetvalue(r, 0, 0, "x", 1));
+  CHECK(!PQresultInstanceData(r, observe) && !counts.created);
+  counts.reject_create = 1;
+  CHECK(!PQfireResultCreateEvents(conn, r));
+  CHECK(calls[PGEVT_RESULTCREATE] == 1 && !PQresultInstanceData(r, observe));
+  PGresult *partial = PQcopyResult(r, PG_COPYRES_EVENTS);
+  CHECK(partial && !counts.copied && calls[PGEVT_RESULTCOPY] == 1);
+  PQclear(partial);
+  counts.reject_create = 0;
+  CHECK(PQfireResultCreateEvents(NULL, r) && PQfireResultCreateEvents(conn, r));
+  CHECK(counts.created == 2 && calls[PGEVT_RESULTCREATE] == 1);
+  CHECK(PQresultInstanceData(r, observe) == r);
+  PQfinish(conn);
+  CHECK(counts.finished == 1 && calls[PGEVT_CONNDESTROY] == 1);
+  PGresult *plain = PQcopyResult(r, PG_COPYRES_TUPLES);
+  CHECK(plain && !PQresultSetInstanceData(plain, observe, r));
+  PQclear(plain);
+  counts.reject_copy = 1;
+  PGresult *failed = PQcopyResult(r, PG_COPYRES_EVENTS | PG_COPYRES_TUPLES);
+  CHECK(failed && !PQresultInstanceData(failed, observe));
+  PQclear(failed);
+  CHECK(!counts.destroyed);
+  counts.reject_copy = 0;
+  PGresult *copy = PQcopyResult(r, PG_COPYRES_EVENTS | PG_COPYRES_TUPLES);
+  CHECK(copy && PQresultInstanceData(copy, observe) == copy);
+  PQclear(r);
+  CHECK(PQfireResultCreateEvents(NULL, copy));
+  PQclear(copy);
+  CHECK(counts.created == 2 && counts.copied == 2 && counts.destroyed == 2);
+  CHECK(!counts.errors && calls[PGEVT_RESULTDESTROY] == 4);
+  return 0;
+}
+
 int main(void) {
 #ifdef REFERENCE
   CHECK(PQlibVersion() == 170004);
 #endif
+  CHECK(!check_events());
   CHECK(!PQcmdStatus(NULL) && !*PQcmdTuples(NULL));
   CHECK(!*PQoidStatus(NULL) && PQoidValue(NULL) == InvalidOid);
   CHECK(!PQnparams(NULL) && PQparamtype(NULL, 0) == InvalidOid);
