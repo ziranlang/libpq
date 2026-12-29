@@ -2,9 +2,9 @@
   "format": 1,
   "name": "ziran/libpq",
   "license": "BSD-3-Clause AND PostgreSQL",
-  "description": "PostgreSQL C99 connection string parsing, results, field metadata, escaping, encoding names and character widths.",
+  "description": "The libpq C99 API: connections, queries, pipelines, COPY and large objects on Linux, with results, escaping and encodings that need no server.",
   "entries": {"libpq": {"source": "libpq.c", "kind": "library"}},
   "dependencies": {"ziran/bytes": "e595aefbad501c9e89b75a71a11a1c70a6c44ef6"},
-  "hosts": {"include": ["libpq-fe.h", "libpq-events.h", "conninfo.h", "encoding.h", "print.h", "pqexpbuffer.h"]},
+  "hosts": {"native": "native.json", "include": ["libpq-fe.h", "libpq-events.h", "conninfo.h", "diagnostic.h", "encoding.h", "print.h", "pqexpbuffer.h", "engine.h", "engine_ops.h", "engine.c", "bridge.h"]},
   "assets": ["LICENSE"]
 }

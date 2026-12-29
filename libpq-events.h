@@ -46,6 +46,11 @@ static inline int PQregisterEventProc(PGconn *conn, PGEventProc proc, const char
     free(e);
     return 0;
   }
+#ifdef ZIRAN_LIBPQ_ENGINE
+  if (conn->watch) {
+    conn->watch(conn);
+  }
+#endif
   return 1;
 }
 

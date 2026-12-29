@@ -167,6 +167,14 @@ static inline void pq_error_message(PQExpBuffer b, const PGresult *r,
 static inline char *PQresultVerboseErrorMessage(const PGresult *r,
                                                 PGVerbosity verbosity,
                                                 PGContextVisibility context) {
+  if (r && r->messages && verbosity >= PQERRORS_TERSE &&
+      verbosity <= PQERRORS_SQLSTATE && context >= PQSHOW_CONTEXT_NEVER &&
+      context <= PQSHOW_CONTEXT_ALWAYS) {
+    /* The provider has formatted this error, which can quote the query. */
+    const char *text = r->messages[verbosity * 3 + context];
+    char *message = malloc(strlen(text) + 1);
+    return message ? strcpy(message, text) : NULL;
+  }
   PQExpBufferData b;
   initPQExpBuffer(&b);
   pq_error_message(&b, r, verbosity, context);

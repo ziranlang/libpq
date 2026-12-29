@@ -1,0 +1,7 @@
+{
+  "register": "zx_libpq_register",
+  "native": {
+    "sources": ["engine.c"],
+    "packages": ["libpq"]
+  }
+}

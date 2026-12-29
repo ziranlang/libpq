@@ -12,7 +12,7 @@
 #include <stdlib.h>
 #ifdef REFERENCE
 /* Exported by libpq 17.4 but declared separately in mb/pg_wchar.h. */
-extern int pg_valid_server_encoding(const char *name);
+extern int(pg_valid_server_encoding)(const char *name);
 #endif
 int main(void) {
 #ifdef REFERENCE

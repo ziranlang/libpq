@@ -2,6 +2,11 @@
 #define ZIRAN_LIBPQ_FE_H
 #include <stdlib.h>
 #include <string.h>
+#if !__STDC_HOSTED__ && !defined(__GNUC__) && !defined(__clang__) && !defined(_MSC_VER)
+/* A ZX image connects through the provider. */
+#define ZIRAN_LIBPQ_ENGINE
+#include <zx.h>
+#endif
 #include "../bytes/ziran_bytes.h"
 #include "conninfo.h"
 #include "pqexpbuffer.h"
@@ -204,8 +209,35 @@ typedef struct pq_event {
   char name[];
 } pq_event;
 
+typedef void (*PQnoticeReceiver)(void *, const PGresult *);
+typedef void (*PQnoticeProcessor)(void *, const char *);
+
+typedef struct {
+  PQnoticeReceiver receiver;
+  void *receiver_data;
+  PQnoticeProcessor processor;
+  void *processor_data;
+} pq_notices;
+
 struct pg_conn {
+#ifdef ZIRAN_LIBPQ_ENGINE
+  /* The provider calls RUN and keeps the connection in HANDLE, in this order. */
+  zx_value run;
+  int reserved;
+  zx_value handle;
+  /* The addresses of these stand for objects that a ZX program cannot read. */
+  char ssl, gss;
+  struct pq_text *texts;
+  const char *const *ssl_names;
+  FILE *trace;
+  /* What the functions below need from the provider. Only connections have these, so a
+   * program that makes none does not need the provider. */
+  char *(*error)(const PGconn *conn);
+  void (*watch)(PGconn *conn);
+  void (*disconnect)(PGconn *conn);
+#endif
   pq_event *events;
+  pq_notices notices;
 };
 
 typedef enum {
@@ -285,6 +317,8 @@ struct pg_result {
   char *errQuery;
   int client_encoding;
   PGMessageField *errFields;
+  char **messages;
+  pq_notices notices;
   ExecStatusType status;
   int fields, count, capacity, binary;
   PGresAttDesc *attrs;
@@ -493,6 +527,21 @@ static inline PGresult *PQmakeEmptyPGresult(PGconn *conn, ExecStatusType status)
   if (r) {
     r->status = status;
     r->bytes = sizeof(PGresult);
+    if (conn) {
+      r->notices = conn->notices;
+    }
+#ifdef ZIRAN_LIBPQ_ENGINE
+    if (conn && conn->error &&
+        (status == PGRES_BAD_RESPONSE || status == PGRES_NONFATAL_ERROR ||
+         status == PGRES_FATAL_ERROR || status == PGRES_PIPELINE_SYNC ||
+         status == PGRES_PIPELINE_ABORTED)) {
+      const char *message = conn->error(conn);
+      r->errMsg = PQresultAlloc(r, strlen(message) + 1);
+      if (r->errMsg) {
+        strcpy(r->errMsg, message);
+      }
+    }
+#endif
     if (conn && !pq_snapshot_events(r, conn->events)) {
       PQclear(r);
       return NULL;
@@ -716,6 +765,9 @@ static inline PGresult *PQcopyResult(const PGresult *src, int flags) {
       }
     }
   }
+  if (flags & PG_COPYRES_NOTICEHOOKS) {
+    r->notices = src->notices;
+  }
   if (flags & PG_COPYRES_EVENTS) {
     if (!pq_snapshot_events(r, src->events)) {
       PQclear(r);
@@ -737,6 +789,11 @@ static inline void PQfinish(PGconn *conn) {
   if (!conn) {
     return;
   }
+#ifdef ZIRAN_LIBPQ_ENGINE
+  if (conn->disconnect) {
+    conn->disconnect(conn);
+  }
+#endif
   for (pq_event *e = conn->events; e; e = e->next) {
     PGEventConnDestroy info = {conn};
     e->proc(PGEVT_CONNDESTROY, &info, e->pass);
@@ -752,4 +809,7 @@ static inline void PQfinish(PGconn *conn) {
 #include "diagnostic.h"
 #include "print.h"
 #include "libpq-events.h"
+#ifdef ZIRAN_LIBPQ_ENGINE
+#include "engine.h"
+#endif
 #endif

@@ -1,8 +1,49 @@
-# PostgreSQL client utilities
+# PostgreSQL client
+
+This module gives C99 programs on ZX the API of libpq 17.4: connections, queries, pipelines, COPY, notifications, large objects and the functions that need no server.
+
+## Connect to a server
+
+```c
+#include <libpq-fe.h>
+#include <stdio.h>
+
+int main(void) {
+  PGconn *conn = PQconnectdb("host=localhost dbname=shop");
+  if (PQstatus(conn) != CONNECTION_OK) {
+    fprintf(stderr, "%s", PQerrorMessage(conn));
+    PQfinish(conn);
+    return 1;
+  }
+  const char *values[] = {"100"};
+  PGresult *r = PQexecParams(conn, "SELECT name, price FROM items WHERE price < $1", 1,
+                             NULL, values, NULL, NULL, 0);
+  for (int i = 0; i < PQntuples(r); i++) {
+    printf("%s: %s\n", PQgetvalue(r, i, 0), PQgetvalue(r, i, 1));
+  }
+  PQclear(r);
+  PQfinish(conn);
+  return 0;
+}
+```
+
+Connections run on Linux with the original libpq 17.4. Get it with `python3 -B build-linux.py`, which prints the `PKG_CONFIG_PATH` to set before `ziran run` or `ziran build`. The script downloads fixed Debian packages, compares their SHA-256 digests and puts them in `build/linux`. Programs that make no connection do not need the library.
+
+Results, notices, events and texts behave as in libpq. A `PGresult` lives in the memory of the program, so it stays valid after `PQfinish`. These parts differ:
+
+- `PQgetssl`, `PQsslStruct` and `PQgetgssctx` return an address that tells whether the connection has such a structure. A ZX program cannot call OpenSSL or GSSAPI with it.
+- `PQtrace` writes to the given stream after each libpq call.
+- `PQsocket` gives the number of the socket for `PQsocketPoll`. Do not close it.
+- `lo_import`, `lo_export`, service files, password files and certificates use the files of the computer, as libpq does.
+- `PQregisterThreadLock` and `PQsetSSLKeyPassHook_OpenSSL` apply to the runtime of the program.
+
+`python3 -B build-linux.py --server` also gets a PostgreSQL server and a Kerberos service for the tests. `python3 -B tests/engine.py` starts both in a temporary folder, runs `connection.c`, `queries.c`, `streams.c` and `objects.c` natively and from saved ZX images, compares the text and stops the servers.
+
+## Escaping and encodings
 
 Include `<libpq-fe.h>` in a Ziran C99 client. `PQescapeBytea` returns SQL literal content using libpq's initial connection-free settings. Its length includes the terminator. `PQunescapeBytea` decodes server output (hex or escape format) and reports the binary length. Free either buffer with `PQfreemem`. SQL parsing removes a quoting layer, so the functions are not direct inverses. `PQmblen` predicts the first character's byte count and `PQmblenBounded` stops at NUL. Neither validates encoding.
 
-Import `libpq.c` for managed values. Pass byte arrays to escape, strings to decode, and UTF-8 strings with a PostgreSQL encoding ID to measure (6 for UTF-8). The adapter releases buffers and returns null on invalid argument types or allocation failure. Use C for raw non-UTF-8 input. This package opens no database connections and executes no queries.
+Import `libpq.c` for managed values. Pass byte arrays to escape, strings to decode, and UTF-8 strings with a PostgreSQL encoding ID to measure (6 for UTF-8). The adapter releases buffers and returns null on invalid argument types or allocation failure. Use C for raw non-UTF-8 input.
 
 ## Expandable buffers in C99
 
@@ -73,14 +114,14 @@ The implementation adapts PostgreSQL 17.4 `fe-print.c` under the PostgreSQL Lice
 
 ## Result events in C99
 
-Include `<libpq-fe.h>` on ZX. It also exposes the event API from `libpq-events.h`. Use the module-specific `PGconn *ctx = pq_event_context()` to own registrations offline. Check for NULL, register each callback once with `PQregisterEventProc`, and pass `ctx` to `PQmakeEmptyPGresult`. After filling the result, call `PQfireResultCreateEvents(ctx, result)`. A retry calls only handlers that have yet to succeed.
+Include `<libpq-fe.h>` on ZX. It also exposes the event API from `libpq-events.h`. Events work on connections as in libpq. Without a server, use the module-specific `PGconn *ctx = pq_event_context()` to own registrations. Check for NULL, register each callback once with `PQregisterEventProc`, and pass `ctx` to `PQmakeEmptyPGresult`. After filling the result, call `PQfireResultCreateEvents(ctx, result)`. A retry calls only handlers that have yet to succeed.
 
 `PQsetInstanceData` and `PQinstanceData` store and retrieve a pointer per registered callback on the context. `PQresultSetInstanceData` and `PQresultInstanceData` do the same on a result. The application owns these pointers. `PG_COPYRES_EVENTS` copies registrations and calls initialized handlers with `PGEVT_RESULTCOPY` after copying any requested tuples. Each handler sets its own destination data. `PQclear` fires destruction callbacks only for successfully initialized handlers. `PQfinish(ctx)` releases the context independently. Keep callback pass-through data valid until all results and the context are released.
 
-The implementation follows PostgreSQL 17.4 `libpq-events.c` and `fe-exec.c` under the PostgreSQL License. No transport or connection reset is implemented. The reference fixture obtains a native `PGconn` with an invalid option that fails before network access.
+The implementation follows PostgreSQL 17.4 `libpq-events.c` and `fe-exec.c` under the PostgreSQL License. The reference fixture obtains a native `PGconn` with an invalid option that fails before network access.
 
 ## Reuse and verification
 
-The BSD-3-Clause Ziran bytes module supplies hex digits. Its strict decoder and validating UTF-8 routines do not implement PostgreSQL's malformed-pair consumption or encoding width rules. The portable adapter follows PostgreSQL 17.4 `src/interfaces/libpq/fe-exec.c`, `fe-misc.c` and `src/common/wchar.c` (PostgreSQL License, see LICENSE). It requires no installed client or server.
+The BSD-3-Clause Ziran bytes module supplies hex digits. Its strict decoder and validating UTF-8 routines do not implement PostgreSQL's malformed-pair consumption or encoding width rules. The portable adapter follows PostgreSQL 17.4 `src/interfaces/libpq/fe-exec.c`, `fe-misc.c` and `src/common/wchar.c` (PostgreSQL License, see LICENSE). These parts need no installed client or server.
 
 Build the [17.4 source distribution](https://ftp.postgresql.org/pub/source/v17.4/) with `./configure --without-icu --without-readline --without-zlib` and `make -C src/interfaces/libpq`. Run `tests/reference.sh /absolute/path/to/postgresql-17.4` to compare binary transcripts. Run `./ziran run modules/libpq/tests/client.c` from the SDK for a portable client check.
