@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- Format PostgreSQL result errors with selectable verbosity, context and query carets in C99.
 - Build and reuse expandable PostgreSQL text and binary buffers in C99.
 - Inspect PostgreSQL connection defaults from service files, environment settings and the effective account in C99.
 - Print PostgreSQL results as text, expanded records or HTML tables from C99.

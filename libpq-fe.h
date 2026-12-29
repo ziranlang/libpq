@@ -282,6 +282,8 @@ struct pg_result {
   int numParameters;
   PGresParamDesc *paramDescs;
   char *errMsg;
+  char *errQuery;
+  int client_encoding;
   PGMessageField *errFields;
   ExecStatusType status;
   int fields, count, capacity, binary;
@@ -747,6 +749,7 @@ static inline void PQfinish(PGconn *conn) {
   free(conn);
 }
 
+#include "diagnostic.h"
 #include "print.h"
 #include "libpq-events.h"
 #endif

@@ -161,11 +161,98 @@ static int check_print(void) {
   return 0;
 }
 
+/* Supply protocol fields offline, as in the command tag tests below. */
+static int add_field(PGresult *r, char code, const char *text) {
+  PGMessageField *field = PQresultAlloc(r, sizeof(PGMessageField) + strlen(text) + 1);
+  if (!field) {
+    return 0;
+  }
+  field->next = r->errFields;
+  field->code = code;
+  strcpy(field->contents, text);
+  r->errFields = field;
+  return 1;
+}
+
+static int check_message(PGresult *r, PGVerbosity level, PGContextVisibility context,
+                         const char *expected) {
+  char *text = PQresultVerboseErrorMessage(r, level, context);
+  int match = text && !strcmp(text, expected);
+  PQfreemem(text);
+  return match;
+}
+
+static int check_diagnostics(void) {
+  CHECK(check_message(NULL, PQERRORS_DEFAULT, PQSHOW_CONTEXT_ALWAYS,
+                      "PGresult is not an error result\n"));
+  PGresult *r = PQmakeEmptyPGresult(NULL, PGRES_FATAL_ERROR);
+  CHECK(r && check_message(r, PQERRORS_VERBOSE, PQSHOW_CONTEXT_ERRORS,
+                           "no error message available\n"));
+  r->errMsg = PQresultAlloc(r, 8);
+  CHECK(r->errMsg);
+  strcpy(r->errMsg, "local\n");
+  CHECK(check_message(r, PQERRORS_DEFAULT, PQSHOW_CONTEXT_ERRORS, "local\n"));
+  CHECK(add_field(r, PG_DIAG_SEVERITY, "ERROR") &&
+        add_field(r, PG_DIAG_MESSAGE_PRIMARY, "missing"));
+  CHECK(add_field(r, PG_DIAG_STATEMENT_POSITION, "10") &&
+        add_field(r, PG_DIAG_MESSAGE_DETAIL, "detail"));
+  CHECK(check_message(r, PQERRORS_SQLSTATE, PQSHOW_CONTEXT_ALWAYS,
+                      "ERROR:  missing at character 10\n"));
+  CHECK(add_field(r, PG_DIAG_SQLSTATE, "42P01") &&
+        add_field(r, PG_DIAG_CONTEXT, "function f"));
+  CHECK(add_field(r, PG_DIAG_MESSAGE_HINT, "check name") &&
+        add_field(r, PG_DIAG_TABLE_NAME, "items"));
+  CHECK(add_field(r, PG_DIAG_SOURCE_FUNCTION, "lookup") &&
+        add_field(r, PG_DIAG_SOURCE_FILE, "rel.c") &&
+        add_field(r, PG_DIAG_SOURCE_LINE, "42"));
+  CHECK(check_message(r, PQERRORS_SQLSTATE, PQSHOW_CONTEXT_ALWAYS, "ERROR:  42P01\n"));
+  CHECK(check_message(
+      r, PQERRORS_DEFAULT, PQSHOW_CONTEXT_NEVER,
+      "ERROR:  missing at character 10\nDETAIL:  detail\nHINT:  check name\n"));
+  r->errQuery = "SELECT\r\n\titems";
+  CHECK(check_message(r, PQERRORS_TERSE, PQSHOW_CONTEXT_ALWAYS,
+                      "ERROR:  missing at character 10\n"));
+  char *verbose =
+      PQresultVerboseErrorMessage(r, PQERRORS_VERBOSE, PQSHOW_CONTEXT_ERRORS);
+  CHECK(!strcmp(PQresultErrorMessage(r), "local\n"));
+  PQclear(r);
+  CHECK(verbose &&
+        !strcmp(verbose, "ERROR:  42P01: missing\nLINE 2:  items\n         ^\n"
+                         "DETAIL:  detail\nHINT:  check name\nCONTEXT:  function "
+                         "f\nTABLE NAME:  items\nLOCATION:  lookup, rel.c:42\n"));
+  PQfreemem(verbose);
+  r = PQmakeEmptyPGresult(NULL, PGRES_NONFATAL_ERROR);
+  CHECK(r && add_field(r, PG_DIAG_MESSAGE_PRIMARY, "notice") &&
+        add_field(r, PG_DIAG_CONTEXT, "here"));
+  CHECK(check_message(r, PQERRORS_DEFAULT, PQSHOW_CONTEXT_ERRORS, "notice\n"));
+  r->errQuery = "0123456789012345678901234567890123456789012345678901234567890123456789"
+                "0123456789";
+  CHECK(add_field(r, PG_DIAG_STATEMENT_POSITION, "61"));
+  CHECK(check_message(
+      r, PQERRORS_DEFAULT, PQSHOW_CONTEXT_NEVER,
+      "notice\nLINE 1: "
+      "...012345678901234567890123456789012345678901234567890123456789...\n"
+      "                                                             ^\n"));
+  PQclear(r);
+  r = PQmakeEmptyPGresult(NULL, PGRES_NONFATAL_ERROR);
+  CHECK(r && add_field(r, PG_DIAG_MESSAGE_PRIMARY, "notice") &&
+        add_field(r, PG_DIAG_CONTEXT, "here"));
+  r->client_encoding = 6;
+  CHECK(add_field(r, PG_DIAG_INTERNAL_QUERY, "界x") &&
+        add_field(r, PG_DIAG_INTERNAL_POSITION, "2"));
+  CHECK(
+      check_message(r, PQERRORS_DEFAULT, PQSHOW_CONTEXT_ALWAYS,
+                    "notice\nLINE 1: 界x\n          ^\nQUERY:  界x\nCONTEXT:  here\n"));
+  PQclear(r);
+  return 0;
+}
+
 int main(void) {
 #ifdef REFERENCE
   CHECK(PQlibVersion() == 170004);
 #endif
   CHECK(!check_print());
+  CHECK(!check_diagnostics());
   CHECK(!check_events());
   CHECK(!PQcmdStatus(NULL) && !*PQcmdTuples(NULL));
   CHECK(!*PQoidStatus(NULL) && PQoidValue(NULL) == InvalidOid);

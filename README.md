@@ -59,6 +59,8 @@ The result owns names, values and `PQresultAlloc` storage until `PQclear`. `PQco
 
 The accessors follow PostgreSQL 17.4 `fe-exec.c` and `postgres_ext.h`. The fixture uses `libpq-int.h` in the reference build to populate metadata normally supplied by the wire protocol. Applications should treat `PGresult` as opaque.
 
+`PQresultVerboseErrorMessage(result, PQERRORS_VERBOSE, PQSHOW_CONTEXT_ERRORS)` formats a separate diagnostic string with SQLSTATE, query position and available object and source details. Free it with `PQfreemem` even if the result has already been cleared. The C99 formatter adapts PostgreSQL 17.4 `fe-exec.c` and `fe-protocol3.c` under the PostgreSQL License and uses the module’s expandable buffers and character widths. Labels use English.
+
 Run `./ziran run modules/libpq/tests/results.c` from the SDK. The reference script runs the same checks against upstream 17.4 and the portable header.
 
 ## Print results in C99
