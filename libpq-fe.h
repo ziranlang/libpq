@@ -742,5 +742,6 @@ static inline void PQfinish(PGconn *conn) {
   free(conn);
 }
 
+#include "print.h"
 #include "libpq-events.h"
 #endif

@@ -131,10 +131,41 @@ static int check_events(void) {
   return 0;
 }
 
+static int check_print(void) {
+  PGresult *r = PQmakeEmptyPGresult(NULL, PGRES_TUPLES_OK);
+  PGresAttDesc attrs[2] = {{0}};
+  attrs[0].name = "id";
+  attrs[1].name = "name";
+  CHECK(r && PQsetResultAttrs(r, 2, attrs));
+  CHECK(PQsetvalue(r, 0, 0, "7", 1) && PQsetvalue(r, 0, 1, "Ada", 3));
+  FILE *out = tmpfile();
+  CHECK(out);
+  PQprintOpt opt = {0};
+  opt.header = 1;
+  opt.align = 1;
+  opt.fieldSep = "|";
+  PQprint(out, r, &opt);
+  PQprintTuples(r, out, 1, 1, 0);
+  PQdisplayTuples(r, out, 1, ":", 1, 0);
+  PQclear(r);
+  rewind(out);
+  const char *expected =
+      "id|name\n--+----\n 7|Ada \n(1 row)\n\n"
+      " id name\n 7 Ada\n"
+      "id :name :\n---:-----:\n7  :Ada  :\n\nQuery returned 1 row.\n";
+  while (*expected) {
+    CHECK(fgetc(out) == *expected++);
+  }
+  CHECK(fgetc(out) == EOF);
+  CHECK(fclose(out) == 0);
+  return 0;
+}
+
 int main(void) {
 #ifdef REFERENCE
   CHECK(PQlibVersion() == 170004);
 #endif
+  CHECK(!check_print());
   CHECK(!check_events());
   CHECK(!PQcmdStatus(NULL) && !*PQcmdTuples(NULL));
   CHECK(!*PQoidStatus(NULL) && PQoidValue(NULL) == InvalidOid);

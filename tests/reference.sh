@@ -24,3 +24,4 @@ for name in '' UTF-8 windows-932 bogus; do
   PGCLIENTENCODING=$name "$work/encoding-reference"
   PGCLIENTENCODING=$name "$work/encoding-module"
 done
+tests/print.sh "$1"

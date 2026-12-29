@@ -34,6 +34,14 @@ The accessors follow PostgreSQL 17.4 `fe-exec.c` and `postgres_ext.h`. The fixtu
 
 Run `./ziran run modules/libpq/tests/results.c` from the SDK. The reference script runs the same checks against upstream 17.4 and the portable header.
 
+## Print results in C99
+
+`PQprintOpt opt = {0}; opt.header = opt.align = 1; opt.fieldSep = "|";` sets up an aligned table. Call `PQprint(stdout, result, &opt)` before `PQclear`. Set `expanded` for one record per block or `html3` for HTML tables. PostgreSQL's HTML format inserts names and values verbatim. Use trusted content. ZX writes directly to the stream and does not launch a terminal pager.
+
+`PQprintTuples(result, stdout, 1, 0, 8)` prints headings and bordered rows with a minimum field width of eight bytes. `PQdisplayTuples(result, stdout, 1, "|", 1, 0)` sizes columns from the data and includes a row count. All three leave the stream and result owned by the caller.
+
+The implementation adapts PostgreSQL 17.4 `fe-print.c` under the PostgreSQL License. It reuses the result accessors and keeps only per-column formatting state. Run `tests/print.sh /absolute/path/to/postgresql-17.4` in the SDK checkout to compare native and ZX output byte for byte with the reference library.
+
 ## Result events in C99
 
 Include `<libpq-fe.h>` on ZX. It also exposes the event API from `libpq-events.h`. Use the module-specific `PGconn *ctx = pq_event_context()` to own registrations offline. Check for NULL, register each callback once with `PQregisterEventProc`, and pass `ctx` to `PQmakeEmptyPGresult`. After filling the result, call `PQfireResultCreateEvents(ctx, result)`. A retry calls only handlers that have yet to succeed.
