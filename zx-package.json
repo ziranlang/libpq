@@ -4,7 +4,7 @@
   "license": "BSD-3-Clause AND PostgreSQL",
   "description": "The libpq C99 API: connections, queries, pipelines, COPY and large objects on Linux, with results, escaping and encodings that need no server.",
   "entries": {"libpq": {"source": "libpq.c", "kind": "library"}},
-  "dependencies": {"ziran/bytes": "e595aefbad501c9e89b75a71a11a1c70a6c44ef6"},
+  "dependencies": {"ziran/bytes": "53b19cf7122cda334845e3905585fac5a3cb2de4"},
   "hosts": {"native": "native.json", "include": ["libpq-fe.h", "libpq-events.h", "conninfo.h", "diagnostic.h", "encoding.h", "print.h", "pqexpbuffer.h", "engine.h", "engine_ops.h", "engine.c", "bridge.h"]},
   "assets": ["LICENSE"]
 }
