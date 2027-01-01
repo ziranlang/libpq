@@ -46,20 +46,26 @@ static PGconn *pg_at(int64_t address) {
 
 /* ---- results ---- */
 
-/* Lay out records twice: first to count them, then into the program's memory. */
+/* Records in the program's memory. Without memory, or after the end of its ROOM, a
+ * block only counts what it needs. */
 typedef struct {
   char *to;
   uint32_t base;
-  size_t used;
+  size_t used, room;
 } Block;
 
-static uint64_t block_put(Block *b, const void *data, size_t size, size_t align) {
-  b->used = (b->used + align - 1) / align * align;
+/* ALIGN is a power of two. */
+static inline uint64_t block_put(Block *b, const void *data, size_t size,
+                                 size_t align) {
+  b->used = (b->used + align - 1) & ~(align - 1);
   size_t at = b->used;
+  b->used += size;
+  if (b->used > b->room) {
+    b->to = NULL;
+  }
   if (b->to && data && size) {
     memcpy(b->to + at, data, size);
   }
-  b->used += size;
   return b->base + at;
 }
 
@@ -95,7 +101,8 @@ static void result_block(Block *b, const PGresult *r, ZpResult *record) {
   /* An empty text for null values and missing names. */
   uint64_t empty = block_put(b, "", 1, 1);
   int columns = record->columns, rows = record->count;
-  size_t cells = b->used = (b->used + 7) / 8 * 8;
+  record->rows = block_put(b, NULL, (size_t)rows * ENGINE_POINTER, 8);
+  size_t cells = b->used = (b->used + 7) & ~(size_t)7;
   block_put(b, NULL, (size_t)rows * columns * sizeof(ZpCell), 8);
   record->attributes = block_put(b, NULL, columns * sizeof(ZpAttribute), 8);
   for (int c = 0; c < columns; ++c) {
@@ -111,10 +118,16 @@ static void result_block(Block *b, const PGresult *r, ZpResult *record) {
     }
   }
   for (int row = 0; row < rows; ++row) {
+    uint64_t first = b->base + cells + (size_t)row * columns * sizeof(ZpCell);
+    if (b->to) {
+      memcpy(b->to + (record->rows - b->base) + (size_t)row * sizeof first, &first,
+             sizeof first);
+    }
     for (int c = 0; c < columns; ++c) {
       ZpCell cell = {empty, -1, 0};
-      if (!PQgetisnull(r, row, c)) {
-        cell.length = PQgetlength(r, row, c);
+      int length = PQgetlength(r, row, c);
+      if (length || !PQgetisnull(r, row, c)) {
+        cell.length = length;
         cell.value = block_put(b, PQgetvalue(r, row, c), (size_t)cell.length + 1, 1);
       }
       if (b->to) {
@@ -135,41 +148,40 @@ static void result_block(Block *b, const PGresult *r, ZpResult *record) {
       record->status == PGRES_FATAL_ERROR) {
     result_errors(b, r, record);
   }
-  record->rows = b->base + cells;
 }
 
 /* Copy a result into a new record of the program. Returns 0 without enough memory. */
+/* The size of the last result with at most one row. The next one is often as large. */
+static _Thread_local size_t result_size;
+
 static uint32_t result_out(const PGresult *r) {
   ZpResult record = {.status = PQresultStatus(r),
                      .columns = PQnfields(r),
                      .count = PQntuples(r),
                      .binary = PQbinaryTuples(r),
                      .parameter_count = PQnparams(r)};
-  snprintf(record.command, sizeof record.command, "%s", PQcmdStatus((PGresult *)r));
-  Block b = {0};
-  result_block(&b, r, &record);
-  uint32_t block = b.used < INT32_MAX ? engine_alloc(b.used) : 0;
-  uint32_t rows =
-      block && record.count ? engine_alloc((size_t)record.count * ENGINE_POINTER) : 0;
-  uint32_t address = block && (rows || !record.count) ? engine_alloc(sizeof record) : 0;
-  if (!address) {
-    engine_release(block);
-    engine_release(rows);
-    return 0;
+  strncpy(record.command, PQcmdStatus((PGresult *)r), sizeof record.command - 1);
+  const size_t start = ZP_RESULT_ROOM + sizeof record;
+  size_t room = record.count <= 1 ? result_size : 0;
+  for (;;) {
+    uint32_t address = room && room < INT32_MAX ? engine_alloc(room) : 0;
+    if (room && !address) {
+      return 0;
+    }
+    Block b = {address ? engine_bytes(address, room) : NULL, address, start, room};
+    result_block(&b, r, &record);
+    if (record.count <= 1) {
+      result_size = b.used;
+    }
+    if (b.to) {
+      record.size = (int32_t)b.used;
+      memset(b.to, 0, ZP_RESULT_ROOM);
+      memcpy(b.to + ZP_RESULT_ROOM, &record, sizeof record);
+      return address;
+    }
+    engine_release(address);
+    room = b.used;
   }
-  b = (Block){engine_bytes(block, b.used), block, 0};
-  result_block(&b, r, &record);
-  uint64_t first = record.rows;
-  for (int i = 0; i < record.count; ++i) {
-    engine_store_pointer(
-        rows + (int64_t)i * ENGINE_POINTER,
-        (uint32_t)(first + (size_t)i * record.columns * sizeof(ZpCell)));
-  }
-  record.block = block;
-  record.rows = rows;
-  record.size = (int32_t)b.used;
-  engine_store(address, &record, sizeof record);
-  return address;
 }
 
 /* Tell the program about the results that libpq creates and drops on the way, when it
@@ -609,7 +621,7 @@ static void op_options(int64_t *at) {
     if (b.to || !(block = engine_alloc(b.used))) {
       break;
     }
-    b = (Block){engine_bytes(block, b.used), block, 0};
+    b = (Block){engine_bytes(block, b.used), block, 0, b.used};
   }
   for (size_t i = 0; block && i < count; ++i) {
     uint32_t value = engine_copy_text(options[i].val);
@@ -640,7 +652,7 @@ static void op_ssl_names(int64_t *at) {
     if (b.to || !(block = engine_alloc(b.used))) {
       break;
     }
-    b = (Block){engine_bytes(block, b.used), block, 0};
+    b = (Block){engine_bytes(block, b.used), block, 0, b.used};
   }
   at[0] = block;
 }
@@ -659,22 +671,30 @@ static void op_escape(int64_t *at) {
     return;
   }
   /* These stop at a zero byte, so a length past the end of the text is allowed. */
-  const char *view = engine_view(at[2]);
-  size_t used = view ? strnlen(view, length) : 0;
-  const char *text = engine_data(at[2], used);
+  const char *view = engine_bytes(at[2], 1);
+  size_t left = view ? engine_linear()->size - (size_t)at[2] : 0;
+  size_t used = view ? strnlen(view, length < left ? length : left) : 0;
   if (at[1] == ZP_PQescapeStringConn) {
     int error = 0;
+    /* This runs no function of the program, so the texts can stay where they are. */
+    if (engine_inside(at[4], used * 2 + 1)) {
+      size = PQescapeStringConn(pg, engine_bytes(at[4], 1), view, used, &error);
+      at[0] = (int64_t)size;
+      at[1] = error;
+      return;
+    }
     char *out = malloc(used * 2 + 1);
     if (!out) {
       engine_throw("libpq is out of memory");
     }
-    size = PQescapeStringConn(pg, out, text, used, &error);
+    size = PQescapeStringConn(pg, out, view, used, &error);
     engine_store(at[4], out, size + 1);
     free(out);
     at[0] = (int64_t)size;
     at[1] = error;
     return;
   }
+  const char *text = engine_data(at[2], used);
   char *out = at[1] == ZP_PQescapeLiteral ? PQescapeLiteral(pg, text, used)
                                           : PQescapeIdentifier(pg, text, used);
   at[0] = engine_copy_text(out);
@@ -700,7 +720,7 @@ static void op_notify(int64_t *at) {
     block_text(&b, n->extra);
     uint32_t block = engine_alloc(b.used);
     if (block) {
-      b = (Block){engine_bytes(block, b.used), block, sizeof(ZpNotify)};
+      b = (Block){engine_bytes(block, b.used), block, sizeof(ZpNotify), b.used};
       ZpNotify record = {.process = n->be_pid};
       record.relation = block_text(&b, n->relname);
       record.extra = block_text(&b, n->extra);

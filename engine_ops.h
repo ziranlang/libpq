@@ -234,9 +234,12 @@ typedef struct {
 /* The error message of a result for each verbosity and visibility of the context. */
 enum { ZP_VERBOSITIES = 4, ZP_VISIBILITIES = 3 };
 
-/* BLOCK holds everything that the other addresses name, except ROWS. */
+/* A result is one block of SIZE bytes: room for the PGresult, this record, and
+ * everything that its addresses name. */
+enum { ZP_RESULT_ROOM = 320 };
+
 typedef struct {
-  uint64_t block, rows, attributes, parameters, message, messages, fields;
+  uint64_t rows, attributes, parameters, message, messages, fields;
   int32_t status, columns, count, binary, parameter_count, size;
   char command[64];
 } ZpResult;

@@ -239,6 +239,7 @@ struct pg_conn {
 #endif
   pq_event *events;
   pq_notices notices;
+  int noticed; /* NOTICES has a function of the program. */
 };
 
 typedef enum {
@@ -317,6 +318,7 @@ struct pg_result {
   pq_notices notices;
   ExecStatusType status;
   int fields, count, capacity, binary;
+  int lent; /* ROWS lies in the memory of the record */
   PGresAttDesc *attrs;
   pq_cell **rows;
   ZsqlPool pool;
@@ -475,7 +477,9 @@ static inline void PQclear(PGresult *r) {
     }
   }
   zsql_pool_free(&r->pool);
-  free(r->rows);
+  if (!r->lent) {
+    free(r->rows);
+  }
   free(r);
 }
 
@@ -651,9 +655,13 @@ static inline int pq_append_row(PGresult *r) {
     if ((size_t)cap > ((size_t)-1 - r->bytes) / sizeof(pq_cell *)) {
       return 0;
     }
-    pq_cell **rows = realloc(r->rows, cap * sizeof(pq_cell *));
+    pq_cell **rows = realloc(r->lent ? NULL : r->rows, cap * sizeof(pq_cell *));
     if (!rows) {
       return 0;
+    }
+    if (r->lent) {
+      memcpy(rows, r->rows, r->count * sizeof(pq_cell *));
+      r->lent = 0;
     }
     r->rows = rows;
     r->bytes += (cap - r->capacity) * sizeof(pq_cell *);

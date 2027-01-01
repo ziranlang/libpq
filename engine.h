@@ -15,6 +15,7 @@ ZP_LAYOUT(attribute, PGresAttDesc, ZpAttribute)
 ZP_LAYOUT(cell, pq_cell, ZpCell)
 ZP_LAYOUT(option, PQconninfoOption, ZpOption)
 #undef ZP_LAYOUT
+typedef char zp_result_room[sizeof(PGresult) <= ZP_RESULT_ROOM ? 1 : -1];
 
 typedef enum {
   CONNECTION_OK,
@@ -110,9 +111,7 @@ typedef struct pq_text {
 
 #define ZP_HANDLE(c) ((c) ? ZSQL_ADDRESS(&(c)->handle) : 0)
 
-static inline int64_t pq_call(int operation, int64_t *at) {
-  return zsql_native(zxv_native("libpq.engine"), operation, at);
-}
+#define pq_call(operation, at) zsql_native(zxv_native("libpq.engine"), operation, at)
 
 static inline void pq_trace_write(FILE *file, int64_t address) {
   char *text = ZSQL_POINTER(char *, address);
@@ -123,16 +122,15 @@ static inline void pq_trace_write(FILE *file, int64_t address) {
   }
 }
 
-/* An operation of a connection, which can add lines to its trace. */
-static inline int64_t pq_engine(const PGconn *c, int operation, int64_t *at) {
-  at[0] = ZP_HANDLE(c);
-  pq_call(operation, at);
-  if (c && c->trace) {
-    int64_t trace[ZP_SLOTS] = {ZP_HANDLE(c), ZP_TRACE_READ};
-    pq_trace_write(c->trace, pq_call(ZP_OP_TRACE, trace));
-  }
-  return at[0];
+static inline void pq_trace_lines(const PGconn *c) {
+  int64_t at[ZP_SLOTS] = {ZP_HANDLE(c), ZP_TRACE_READ};
+  pq_trace_write(c->trace, pq_call(ZP_OP_TRACE, at));
 }
+
+/* An operation of a connection, which can add lines to its trace. */
+#define pq_engine(c, operation, at)                                                    \
+  ((at)[0] = ZP_HANDLE(c), pq_call(operation, at),                                     \
+   (c) && (c)->trace ? pq_trace_lines(c) : (void)0, (at)[0])
 
 static inline int64_t pq_number(const PGconn *c, int function) {
   int64_t at[ZP_SLOTS] = {0, function};
@@ -181,36 +179,30 @@ static inline char *pq_borrow(const PGconn *c, int function, const char *name) {
 
 /* ---- results ---- */
 
-/* Take over a record of the provider. */
+/* Complete a record of the provider, which has room for the PGresult in front. */
 static inline PGresult *pq_result(PGconn *c, int64_t address) {
-  ZpResult *in = ZSQL_POINTER(ZpResult *, address);
-  if (!in) {
+  PGresult *r = ZSQL_POINTER(PGresult *, address);
+  const ZpResult *in = ZSQL_POINTER(const ZpResult *, address + ZP_RESULT_ROOM);
+  if (!r) {
     return NULL;
   }
-  PGresult *r = calloc(1, sizeof(PGresult));
-  if (r && zsql_pool_adopt(&r->pool, ZSQL_POINTER(void *, in->block))) {
-    r->rows = ZSQL_POINTER(pq_cell **, in->rows);
-    r->attrs = ZSQL_POINTER(PGresAttDesc *, in->attributes);
-    r->paramDescs = ZSQL_POINTER(PGresParamDesc *, in->parameters);
-    r->errMsg = ZSQL_POINTER(char *, in->message);
-    r->messages = ZSQL_POINTER(char **, in->messages);
-    r->errFields = ZSQL_POINTER(PGMessageField *, in->fields);
-    r->status = (ExecStatusType)in->status;
-    r->fields = in->columns;
-    r->count = r->capacity = in->count;
-    r->binary = in->binary;
-    r->numParameters = in->parameter_count;
-    r->bytes =
-        sizeof(PGresult) + (size_t)in->size + (size_t)in->count * sizeof(pq_cell *);
-    memcpy(r->cmdStatus, in->command, sizeof(r->cmdStatus));
+  r->rows = ZSQL_POINTER(pq_cell **, in->rows);
+  r->lent = 1;
+  r->attrs = ZSQL_POINTER(PGresAttDesc *, in->attributes);
+  r->paramDescs = ZSQL_POINTER(PGresParamDesc *, in->parameters);
+  r->errMsg = ZSQL_POINTER(char *, in->message);
+  r->messages = ZSQL_POINTER(char **, in->messages);
+  r->errFields = ZSQL_POINTER(PGMessageField *, in->fields);
+  r->status = (ExecStatusType)in->status;
+  r->fields = in->columns;
+  r->count = r->capacity = in->count;
+  r->binary = in->binary;
+  r->numParameters = in->parameter_count;
+  r->bytes = (size_t)in->size;
+  memcpy(r->cmdStatus, in->command, sizeof(r->cmdStatus));
+  if (c->noticed) {
     r->notices = c->notices;
-  } else {
-    free(ZSQL_POINTER(void *, in->block));
-    free(ZSQL_POINTER(void *, in->rows));
-    free(r);
-    r = NULL;
   }
-  free(in);
   return r;
 }
 
@@ -233,6 +225,7 @@ static void pq_connection_run(double address) {
   if (at[1] == ZP_EVENT_NOTICE) {
     PGresult *r = pq_result(c, at[2]);
     if (r) {
+      r->notices = c->notices;
       c->notices.receiver(c->notices.receiver_data, r);
       PQclear(r);
     }
@@ -275,6 +268,9 @@ static void pq_default_processor(void *data, const char *message) {
 static inline PQnoticeReceiver
 PQsetNoticeReceiver(PGconn *conn, PQnoticeReceiver receiver, void *data) {
   PQnoticeReceiver old = conn ? conn->notices.receiver : NULL;
+  if (conn) {
+    conn->noticed = 1;
+  }
   if (conn && receiver) {
     conn->notices.receiver = receiver;
     conn->notices.receiver_data = data;
@@ -285,6 +281,9 @@ PQsetNoticeReceiver(PGconn *conn, PQnoticeReceiver receiver, void *data) {
 static inline PQnoticeProcessor
 PQsetNoticeProcessor(PGconn *conn, PQnoticeProcessor processor, void *data) {
   PQnoticeProcessor old = conn ? conn->notices.processor : NULL;
+  if (conn) {
+    conn->noticed = 1;
+  }
   if (conn && processor) {
     conn->notices.processor = processor;
     conn->notices.processor_data = data;
