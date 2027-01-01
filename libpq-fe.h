@@ -231,6 +231,7 @@ struct pg_conn {
   struct pq_text *texts;
   const char *const *ssl_names;
   FILE *trace;
+  int escape; /* How to escape a text like the one before, see pq_escape_text. */
   /* What the functions below need from the provider. Only connections have these, so a
    * program that makes none does not need the provider. */
   char *(*error)(const PGconn *conn);

@@ -2,7 +2,7 @@
 
 ## [Unreleased]
 
-- Read results, above all rows one by one, and copy data faster on ZX.
+- Read results, above all rows one by one, copy data and escape texts faster on ZX.
 - Use the shared SQL core. A result keeps its values in a few large blocks instead of two allocations per value.
 - Connect to PostgreSQL servers from ZX on Linux with every function of libpq 17.4: queries, pipelines, COPY, notifications, large objects, SSL and Kerberos.
 - Format PostgreSQL result errors with selectable verbosity, context and query carets in C99.

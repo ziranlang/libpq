@@ -129,9 +129,24 @@ static inline void pq_trace_lines(const PGconn *c) {
   pq_trace_write(c->trace, pq_call(ZP_OP_TRACE, at));
 }
 
-/* An operation of a connection, which can add lines to its trace. */
+/* What a connection knows for the next text to escape. */
+enum {
+  ZP_ESCAPE_UNKNOWN, /* Something else happened since the last one. */
+  ZP_ESCAPE_QUOTES,
+  ZP_ESCAPE_NO_BACKSLASHES,
+  ZP_ESCAPE_BACKSLASHES
+};
+
+static inline void pq_happened(const PGconn *c) {
+  if (c) {
+    ((PGconn *)c)->escape = ZP_ESCAPE_UNKNOWN;
+  }
+}
+
+/* An operation of a connection, which can add lines to its trace and run functions of
+ * the program that work with the connection too. */
 #define pq_engine(c, operation, at)                                                    \
-  ((at)[0] = ZP_HANDLE(c), pq_call(operation, at),                                     \
+  (pq_happened(c), (at)[0] = ZP_HANDLE(c), pq_call(operation, at), pq_happened(c),     \
    (c) && (c)->trace ? pq_trace_lines(c) : (void)0, (at)[0])
 
 static inline int64_t pq_number(const PGconn *c, int function) {
@@ -886,11 +901,60 @@ static inline int PQendcopy(PGconn *conn) {
 
 /* ---- quoting and passwords ---- */
 
+/* Escape an ASCII text, which has the same form in every encoding. Returns -1 for a
+ * text that only the library can escape. HOW knows what the server makes of a
+ * backslash. */
+static inline int64_t pq_escape_text(char *to, const char *from, size_t length,
+                                     int how) {
+  size_t size = 0;
+  for (size_t i = 0; i < length && from[i]; i++) {
+    unsigned char c = (unsigned char)from[i];
+    if (c > 127 || (c == '\\' && how == ZP_ESCAPE_QUOTES)) {
+      return -1;
+    }
+    if (c == '\'' || (c == '\\' && how == ZP_ESCAPE_BACKSLASHES)) {
+      to[size++] = (char)c;
+    }
+    to[size++] = (char)c;
+  }
+  to[size] = '\0';
+  return (int64_t)size;
+}
+
+/* What the SIZE of a text that the library escaped tells about the next one. */
+static inline int pq_escape_learn(const char *from, size_t length, int64_t size) {
+  int64_t plain = 0;
+  int backslash = 0;
+  for (size_t i = 0; i < length && from[i]; i++) {
+    unsigned char c = (unsigned char)from[i];
+    if (c > 127) {
+      return ZP_ESCAPE_QUOTES;
+    }
+    plain += 1 + (c == '\'');
+    backslash |= c == '\\';
+  }
+  return !backslash      ? ZP_ESCAPE_QUOTES
+         : size == plain ? ZP_ESCAPE_NO_BACKSLASHES
+                         : ZP_ESCAPE_BACKSLASHES;
+}
+
 static inline size_t PQescapeStringConn(PGconn *conn, char *to, const char *from,
                                         size_t length, int *error) {
-  int64_t at[ZP_SLOTS] = {0, ZP_PQescapeStringConn, ZSQL_ADDRESS(from), (int64_t)length,
-                          ZSQL_ADDRESS(to)};
-  pq_engine(conn, ZP_OP_ESCAPE, at);
+  /* The library also clears the error of the connection, so it gets the first text. */
+  int64_t size = conn && conn->escape != ZP_ESCAPE_UNKNOWN
+                     ? pq_escape_text(to, from, length, conn->escape)
+                     : -1;
+  int64_t at[ZP_SLOTS] = {size, 0};
+  if (size < 0) {
+    at[1] = ZP_PQescapeStringConn;
+    at[2] = ZSQL_ADDRESS(from);
+    at[3] = (int64_t)length;
+    at[4] = ZSQL_ADDRESS(to);
+    pq_engine(conn, ZP_OP_ESCAPE, at);
+    if (conn && !at[1]) {
+      conn->escape = pq_escape_learn(from, length, at[0]);
+    }
+  }
   if (error) {
     *error = (int)at[1];
   }

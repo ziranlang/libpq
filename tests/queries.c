@@ -130,6 +130,42 @@ static void errors(PGconn *conn) {
          PQsetErrorContextVisibility(conn, PQSHOW_CONTEXT_ERRORS));
 }
 
+/* Many texts in a row, and what they do to the error of the connection. */
+static void escaping(PGconn *conn) {
+  static const char *const texts[] = {
+      "plain", "it's", "''", "", "a\\b", "\\'\\", "caf\xc3\xa9's", "bad \xff", "last"};
+  char out[64];
+  for (int turn = 0; turn < 4; turn++) {
+    if (turn == 2) {
+      PQclear(PQexec(conn, "SET standard_conforming_strings = off"));
+      PQclear(PQexec(conn, "SET escape_string_warning = off"));
+    }
+    PQclear(PQexec(conn, "SELECT nothing"));
+    printf("error before: %d\n", *PQerrorMessage(conn) != 0);
+    for (size_t i = 0; i < sizeof texts / sizeof *texts; i++) {
+      int error = 5;
+      size_t length = PQescapeStringConn(conn, out, texts[i], strlen(texts[i]), &error);
+      printf("  %d %d", (int)length, error);
+      for (size_t k = 0; k < length; k++) {
+        printf(" %02x", (unsigned char)out[k]);
+      }
+      printf(out[length] ? " no end\n" : "\n");
+      if (turn % 2 && i == 3) {
+        PQclear(PQexec(conn, "SELECT nothing"));
+      }
+    }
+    printf("error after: %d\n", *PQerrorMessage(conn) != 0);
+  }
+  PQclear(PQexec(conn, "RESET standard_conforming_strings"));
+  PQclear(PQexec(conn, "RESET escape_string_warning"));
+  size_t length = PQescapeStringConn(conn, out, "one\0two", 7, NULL);
+  printf("%d", (int)length);
+  length = PQescapeStringConn(conn, out, "one\0two", 7, NULL);
+  printf(" %d", (int)length);
+  length = PQescapeStringConn(conn, out, "it's short", 4, NULL);
+  printf(" %d %s\n", (int)length, out);
+}
+
 static void quoting(PGconn *conn) {
   char out[64];
   int error = 5;
@@ -241,6 +277,7 @@ int main(void) {
   parameters(conn);
   errors(conn);
   quoting(conn);
+  escaping(conn);
   functions(conn);
   PQfinish(conn);
   events();
