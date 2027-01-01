@@ -5,7 +5,7 @@
 #include <stdio.h>
 #include "engine_ops.h"
 #define BRIDGE_LIBRARY "libpq"
-#include "bridge.h"
+#include "../sql/objects.h"
 
 /* A connection of the program. GUEST is the address of its PGconn. */
 typedef struct Connection {
@@ -977,30 +977,21 @@ static ZxValue engine_native(ZxRuntime *r, ZxValue self, const ZxValue *args,
   static void (*const operations[])(int64_t *) = {ZP_OPERATIONS(ENGINE_ENTRY)};
 #undef ENGINE_ENTRY
   (void)self;
-  if (count != 2 || args[0].type != ZX_NUMBER || !(args[0].number >= 0) ||
-      args[0].number >= ZP_OP_COUNT || args[1].type != ZX_NUMBER ||
-      !(args[1].number > 0 && args[1].number <= UINT32_MAX)) {
-    zx_throw(r, zx_utf8(r, "libpq.engine: unknown operation"));
-  }
-  uint32_t address = (uint32_t)args[1].number;
   int64_t at[ZP_SLOTS];
   EngineFrame f;
-  engine_enter(r, &f);
-  memcpy(at, engine_bytes(address, sizeof at), sizeof at);
-  if (connections && !operation_reads((int)args[0].number, at)) {
+  int operation = engine_begin(&f, r, args, count, ZP_OP_COUNT, at, sizeof at);
+  if (connections && !operation_reads(operation, at)) {
     for (Connection *c = connections; c; c = c->next) {
       if (c->callbacks && c->runtime == r && at[0] == c->guest + ENGINE_POINTER) {
         engine_throw("libpq: a callback can read its connection, but not use it");
       }
     }
   }
-  operations[(int)args[0].number](at);
-  engine_store(address, at, sizeof at);
+  operations[operation](at);
   if (connections_ended) {
     connections_sweep();
   }
-  engine_leave(&f);
-  return zx_void();
+  return engine_end(&f, args, at, sizeof at);
 }
 
 void zx_libpq_register(ZxRuntime *r, void *platform) {

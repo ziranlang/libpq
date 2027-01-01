@@ -5,6 +5,7 @@
  * results, which are the same with and without a server. */
 #include <limits.h>
 #include <signal.h>
+#include "../sql/call.h"
 #include "engine_ops.h"
 
 /* The provider reads and writes these records in place. */
@@ -107,18 +108,14 @@ typedef struct pq_text {
   char name[];
 } pq_text;
 
-#define ZP_AT(p) ((int64_t)(uintptr_t)(p))
-#define ZP_POINTER(type, slot) ((type)(uintptr_t)(slot))
-#define ZP_HANDLE(c) ((c) ? ZP_AT(&(c)->handle) : 0)
+#define ZP_HANDLE(c) ((c) ? ZSQL_ADDRESS(&(c)->handle) : 0)
 
 static inline int64_t pq_call(int operation, int64_t *at) {
-  zx_value args[2] = {zxv_number(operation), zxv_number((double)(uintptr_t)at)};
-  zxv_call(zxv_native("libpq.engine"), zxv_array_from(args, 2));
-  return at[0];
+  return zsql_native(zxv_native("libpq.engine"), operation, at);
 }
 
 static inline void pq_trace_write(FILE *file, int64_t address) {
-  char *text = ZP_POINTER(char *, address);
+  char *text = ZSQL_POINTER(char *, address);
   if (text) {
     fwrite(text, 1, strlen(text), file);
     fflush(file);
@@ -148,7 +145,7 @@ static inline int64_t pq_setting(PGconn *c, int function, int64_t value) {
 }
 
 static inline int64_t pq_command(PGconn *c, int function, const char *text) {
-  int64_t at[ZP_SLOTS] = {0, function, ZP_AT(text)};
+  int64_t at[ZP_SLOTS] = {0, function, ZSQL_ADDRESS(text)};
   return pq_engine(c, ZP_OP_COMMAND, at);
 }
 
@@ -156,8 +153,8 @@ static inline int64_t pq_command(PGconn *c, int function, const char *text) {
 static inline char *pq_borrow(const PGconn *c, int function, const char *name) {
   static pq_text *unconnected;
   pq_text **list = c ? &((PGconn *)c)->texts : &unconnected, *t = *list;
-  int64_t at[ZP_SLOTS] = {0, function, ZP_AT(name)};
-  char *value = ZP_POINTER(char *, pq_engine(c, ZP_OP_TEXT, at));
+  int64_t at[ZP_SLOTS] = {0, function, ZSQL_ADDRESS(name)};
+  char *value = ZSQL_POINTER(char *, pq_engine(c, ZP_OP_TEXT, at));
   const char *key = name ? name : "";
   while (t && (t->function != function || strcmp(t->name, key))) {
     t = t->next;
@@ -186,35 +183,30 @@ static inline char *pq_borrow(const PGconn *c, int function, const char *name) {
 
 /* Take over a record of the provider. */
 static inline PGresult *pq_result(PGconn *c, int64_t address) {
-  ZpResult *in = ZP_POINTER(ZpResult *, address);
+  ZpResult *in = ZSQL_POINTER(ZpResult *, address);
   if (!in) {
     return NULL;
   }
   PGresult *r = calloc(1, sizeof(PGresult));
-  pq_block *block = malloc(sizeof(pq_block));
-  if (r && block) {
-    block->next = NULL;
-    block->data = ZP_POINTER(void *, in->block);
-    r->blocks = block;
-    r->rows = ZP_POINTER(pq_cell **, in->rows);
-    r->attrs = ZP_POINTER(PGresAttDesc *, in->attributes);
-    r->paramDescs = ZP_POINTER(PGresParamDesc *, in->parameters);
-    r->errMsg = ZP_POINTER(char *, in->message);
-    r->messages = ZP_POINTER(char **, in->messages);
-    r->errFields = ZP_POINTER(PGMessageField *, in->fields);
+  if (r && zsql_pool_adopt(&r->pool, ZSQL_POINTER(void *, in->block))) {
+    r->rows = ZSQL_POINTER(pq_cell **, in->rows);
+    r->attrs = ZSQL_POINTER(PGresAttDesc *, in->attributes);
+    r->paramDescs = ZSQL_POINTER(PGresParamDesc *, in->parameters);
+    r->errMsg = ZSQL_POINTER(char *, in->message);
+    r->messages = ZSQL_POINTER(char **, in->messages);
+    r->errFields = ZSQL_POINTER(PGMessageField *, in->fields);
     r->status = (ExecStatusType)in->status;
     r->fields = in->columns;
     r->count = r->capacity = in->count;
     r->binary = in->binary;
     r->numParameters = in->parameter_count;
-    r->bytes = sizeof(PGresult) + sizeof(pq_block) + (size_t)in->size +
-               (size_t)in->count * sizeof(pq_cell *);
+    r->bytes =
+        sizeof(PGresult) + (size_t)in->size + (size_t)in->count * sizeof(pq_cell *);
     memcpy(r->cmdStatus, in->command, sizeof(r->cmdStatus));
     r->notices = c->notices;
   } else {
-    free(ZP_POINTER(void *, in->block));
-    free(ZP_POINTER(void *, in->rows));
-    free(block);
+    free(ZSQL_POINTER(void *, in->block));
+    free(ZSQL_POINTER(void *, in->rows));
     free(r);
     r = NULL;
   }
@@ -224,20 +216,20 @@ static inline PGresult *pq_result(PGconn *c, int64_t address) {
 
 /* What an operation with a PGresult returned. */
 static inline PGresult *pq_take(PGconn *c, int64_t *at) {
-  return at[2] ? ZP_POINTER(PGresult *, at[2]) : pq_result(c, at[1]);
+  return at[2] ? ZSQL_POINTER(PGresult *, at[2]) : pq_result(c, at[1]);
 }
 
 static inline PGresult *pq_result_of(PGconn *c, int function, const char *text,
                                      const char *second) {
-  int64_t at[ZP_SLOTS] = {0, function, ZP_AT(text), ZP_AT(second)};
+  int64_t at[ZP_SLOTS] = {0, function, ZSQL_ADDRESS(text), ZSQL_ADDRESS(second)};
   pq_engine(c, ZP_OP_RESULT, at);
   return pq_take(c, at);
 }
 
 /* The provider calls this for notices, and for events once a program asks for them. */
 static void pq_connection_run(double address) {
-  int64_t *at = ZP_POINTER(int64_t *, address);
-  PGconn *c = ZP_POINTER(PGconn *, at[0]);
+  int64_t *at = ZSQL_POINTER(int64_t *, address);
+  PGconn *c = ZSQL_POINTER(PGconn *, at[0]);
   if (at[1] == ZP_EVENT_NOTICE) {
     PGresult *r = pq_result(c, at[2]);
     if (r) {
@@ -250,9 +242,9 @@ static void pq_connection_run(double address) {
       pq_snapshot_events(r, c->events);
       PQfireResultCreateEvents(c, r);
     }
-    at[2] = ZP_AT(r);
+    at[2] = ZSQL_ADDRESS(r);
   } else if (at[1] == ZP_EVENT_DROPPED) {
-    PQclear(ZP_POINTER(PGresult *, at[2]));
+    PQclear(ZSQL_POINTER(PGresult *, at[2]));
   } else if (at[1] == ZP_EVENT_RESET) {
     for (pq_event *e = c->events; e; e = e->next) {
       PGEventConnReset info = {c};
@@ -319,7 +311,7 @@ static inline PGconn *pq_connect(int function, int64_t *at) {
   c->error = pq_error;
   c->watch = pq_watch;
   c->disconnect = pq_disconnect;
-  at[0] = ZP_AT(c);
+  at[0] = ZSQL_ADDRESS(c);
   at[1] = function;
   pq_call(ZP_OP_CONNECT, at);
   if (!at[1]) {
@@ -330,25 +322,27 @@ static inline PGconn *pq_connect(int function, int64_t *at) {
 }
 
 static inline PGconn *PQconnectdb(const char *conninfo) {
-  int64_t at[ZP_SLOTS] = {0, 0, ZP_AT(conninfo)};
+  int64_t at[ZP_SLOTS] = {0, 0, ZSQL_ADDRESS(conninfo)};
   return pq_connect(ZP_PQconnectdb, at);
 }
 
 static inline PGconn *PQconnectStart(const char *conninfo) {
-  int64_t at[ZP_SLOTS] = {0, 0, ZP_AT(conninfo)};
+  int64_t at[ZP_SLOTS] = {0, 0, ZSQL_ADDRESS(conninfo)};
   return pq_connect(ZP_PQconnectStart, at);
 }
 
 static inline PGconn *PQconnectdbParams(const char *const *keywords,
                                         const char *const *values, int expand_dbname) {
-  int64_t at[ZP_SLOTS] = {0, 0, ZP_AT(keywords), ZP_AT(values), expand_dbname};
+  int64_t at[ZP_SLOTS] = {0, 0, ZSQL_ADDRESS(keywords), ZSQL_ADDRESS(values),
+                          expand_dbname};
   return pq_connect(ZP_PQconnectdbParams, at);
 }
 
 static inline PGconn *PQconnectStartParams(const char *const *keywords,
                                            const char *const *values,
                                            int expand_dbname) {
-  int64_t at[ZP_SLOTS] = {0, 0, ZP_AT(keywords), ZP_AT(values), expand_dbname};
+  int64_t at[ZP_SLOTS] = {0, 0, ZSQL_ADDRESS(keywords), ZSQL_ADDRESS(values),
+                          expand_dbname};
   return pq_connect(ZP_PQconnectStartParams, at);
 }
 
@@ -358,13 +352,13 @@ static inline PGconn *PQsetdbLogin(const char *host, const char *port,
                                    const char *password) {
   int64_t at[ZP_SLOTS] = {0,
                           0,
-                          ZP_AT(host),
-                          ZP_AT(port),
-                          ZP_AT(options),
-                          ZP_AT(tty),
-                          ZP_AT(dbname),
-                          ZP_AT(login),
-                          ZP_AT(password)};
+                          ZSQL_ADDRESS(host),
+                          ZSQL_ADDRESS(port),
+                          ZSQL_ADDRESS(options),
+                          ZSQL_ADDRESS(tty),
+                          ZSQL_ADDRESS(dbname),
+                          ZSQL_ADDRESS(login),
+                          ZSQL_ADDRESS(password)};
   return pq_connect(ZP_PQsetdbLogin, at);
 }
 
@@ -372,13 +366,14 @@ static inline PGconn *PQsetdbLogin(const char *host, const char *port,
   PQsetdbLogin(host, port, options, tty, dbname, NULL, NULL)
 
 static inline PGPing PQping(const char *conninfo) {
-  int64_t at[ZP_SLOTS] = {ZP_AT(conninfo)};
+  int64_t at[ZP_SLOTS] = {ZSQL_ADDRESS(conninfo)};
   return (PGPing)pq_call(ZP_OP_PING, at);
 }
 
 static inline PGPing PQpingParams(const char *const *keywords,
                                   const char *const *values, int expand_dbname) {
-  int64_t at[ZP_SLOTS] = {0, ZP_AT(keywords), ZP_AT(values), expand_dbname};
+  int64_t at[ZP_SLOTS] = {0, ZSQL_ADDRESS(keywords), ZSQL_ADDRESS(values),
+                          expand_dbname};
   return (PGPing)pq_call(ZP_OP_PING, at);
 }
 
@@ -415,7 +410,7 @@ static inline PostgresPollingStatusType PQresetPoll(PGconn *conn) {
 
 static inline PQconninfoOption *PQconninfo(PGconn *conn) {
   int64_t at[ZP_SLOTS] = {0};
-  return ZP_POINTER(PQconninfoOption *, pq_engine(conn, ZP_OP_OPTIONS, at));
+  return ZSQL_POINTER(PQconninfoOption *, pq_engine(conn, ZP_OP_OPTIONS, at));
 }
 
 static inline char *PQdb(const PGconn *conn) {
@@ -534,7 +529,7 @@ static inline const char *const *PQsslAttributeNames(PGconn *conn) {
   const char *const **slot = conn ? &conn->ssl_names : &unconnected;
   int64_t at[ZP_SLOTS] = {0};
   const char *const *names =
-      ZP_POINTER(const char *const *, pq_engine(conn, ZP_OP_SSL_NAMES, at));
+      ZSQL_POINTER(const char *const *, pq_engine(conn, ZP_OP_SSL_NAMES, at));
   if (*slot && names && !(*slot)[0] == !names[0]) {
     free((void *)names);
   } else {
@@ -546,7 +541,7 @@ static inline const char *const *PQsslAttributeNames(PGconn *conn) {
 
 /* A pointer that is only good to compare, because OpenSSL is outside the program. */
 static inline void *PQsslStruct(PGconn *conn, const char *name) {
-  int64_t at[ZP_SLOTS] = {0, ZP_PQsslStruct, ZP_AT(name)};
+  int64_t at[ZP_SLOTS] = {0, ZP_PQsslStruct, ZSQL_ADDRESS(name)};
   return conn && name && pq_engine(conn, ZP_OP_NUMBER, at) ? &conn->ssl : NULL;
 }
 
@@ -583,18 +578,18 @@ static void pq_default_lock(int acquire) {
 }
 
 static void pq_hook_run(double address) {
-  int64_t *at = ZP_POINTER(int64_t *, address);
+  int64_t *at = ZSQL_POINTER(int64_t *, address);
   if (at[1] == ZP_EVENT_LOCK) {
     pq_lock((int)at[2]);
   } else if (at[1] == ZP_EVENT_KEY) {
-    at[2] =
-        pq_key_hook(ZP_POINTER(char *, at[2]), (int)at[3], ZP_POINTER(PGconn *, at[4]));
+    at[2] = pq_key_hook(ZSQL_POINTER(char *, at[2]), (int)at[3],
+                        ZSQL_POINTER(PGconn *, at[4]));
   }
 }
 
 static inline void pq_hook(int which, bool on) {
   pq_hook_calls[which] = zxv_callback(pq_hook_run);
-  int64_t at[ZP_SLOTS] = {which, on ? ZP_AT(&pq_hook_calls[which]) : 0};
+  int64_t at[ZP_SLOTS] = {which, on ? ZSQL_ADDRESS(&pq_hook_calls[which]) : 0};
   pq_call(ZP_OP_HOOK, at);
 }
 
@@ -616,7 +611,7 @@ static inline void PQsetSSLKeyPassHook_OpenSSL(PQsslKeyPassHook_OpenSSL_type hoo
 
 static inline int PQdefaultSSLKeyPassHook_OpenSSL(char *buffer, int size,
                                                   PGconn *conn) {
-  int64_t at[ZP_SLOTS] = {ZP_AT(buffer), size, ZP_HANDLE(conn)};
+  int64_t at[ZP_SLOTS] = {ZSQL_ADDRESS(buffer), size, ZP_HANDLE(conn)};
   return (int)pq_call(ZP_OP_KEY_PASSWORD, at);
 }
 
@@ -630,10 +625,10 @@ static inline PGresult *PQexec(PGconn *conn, const char *query) {
 static inline void pq_query(PGconn *c, int64_t *at, int function, const char *name,
                             const char *command, int count, const Oid *types) {
   at[1] = function;
-  at[2] = ZP_AT(name);
-  at[3] = ZP_AT(command);
+  at[2] = ZSQL_ADDRESS(name);
+  at[3] = ZSQL_ADDRESS(command);
   at[4] = count;
-  at[5] = ZP_AT(types);
+  at[5] = ZSQL_ADDRESS(types);
   pq_engine(c, ZP_OP_QUERY, at);
 }
 
@@ -641,8 +636,16 @@ static inline PGresult *PQexecParams(PGconn *conn, const char *command, int coun
                                      const Oid *types, const char *const *values,
                                      const int *lengths, const int *formats,
                                      int result_format) {
-  int64_t at[ZP_SLOTS] = {
-      0, 0, 0, 0, 0, 0, ZP_AT(values), ZP_AT(lengths), ZP_AT(formats), result_format};
+  int64_t at[ZP_SLOTS] = {0,
+                          0,
+                          0,
+                          0,
+                          0,
+                          0,
+                          ZSQL_ADDRESS(values),
+                          ZSQL_ADDRESS(lengths),
+                          ZSQL_ADDRESS(formats),
+                          result_format};
   pq_query(conn, at, ZP_PQexecParams, NULL, command, count, types);
   return pq_take(conn, at);
 }
@@ -657,8 +660,16 @@ static inline PGresult *PQprepare(PGconn *conn, const char *name, const char *qu
 static inline PGresult *PQexecPrepared(PGconn *conn, const char *name, int count,
                                        const char *const *values, const int *lengths,
                                        const int *formats, int result_format) {
-  int64_t at[ZP_SLOTS] = {
-      0, 0, 0, 0, 0, 0, ZP_AT(values), ZP_AT(lengths), ZP_AT(formats), result_format};
+  int64_t at[ZP_SLOTS] = {0,
+                          0,
+                          0,
+                          0,
+                          0,
+                          0,
+                          ZSQL_ADDRESS(values),
+                          ZSQL_ADDRESS(lengths),
+                          ZSQL_ADDRESS(formats),
+                          result_format};
   pq_query(conn, at, ZP_PQexecPrepared, name, NULL, count, NULL);
   return pq_take(conn, at);
 }
@@ -671,8 +682,16 @@ static inline int PQsendQueryParams(PGconn *conn, const char *command, int count
                                     const Oid *types, const char *const *values,
                                     const int *lengths, const int *formats,
                                     int result_format) {
-  int64_t at[ZP_SLOTS] = {
-      0, 0, 0, 0, 0, 0, ZP_AT(values), ZP_AT(lengths), ZP_AT(formats), result_format};
+  int64_t at[ZP_SLOTS] = {0,
+                          0,
+                          0,
+                          0,
+                          0,
+                          0,
+                          ZSQL_ADDRESS(values),
+                          ZSQL_ADDRESS(lengths),
+                          ZSQL_ADDRESS(formats),
+                          result_format};
   pq_query(conn, at, ZP_PQsendQueryParams, NULL, command, count, types);
   return (int)at[0];
 }
@@ -687,8 +706,16 @@ static inline int PQsendPrepare(PGconn *conn, const char *name, const char *quer
 static inline int PQsendQueryPrepared(PGconn *conn, const char *name, int count,
                                       const char *const *values, const int *lengths,
                                       const int *formats, int result_format) {
-  int64_t at[ZP_SLOTS] = {
-      0, 0, 0, 0, 0, 0, ZP_AT(values), ZP_AT(lengths), ZP_AT(formats), result_format};
+  int64_t at[ZP_SLOTS] = {0,
+                          0,
+                          0,
+                          0,
+                          0,
+                          0,
+                          ZSQL_ADDRESS(values),
+                          ZSQL_ADDRESS(lengths),
+                          ZSQL_ADDRESS(formats),
+                          result_format};
   pq_query(conn, at, ZP_PQsendQueryPrepared, name, NULL, count, NULL);
   return (int)at[0];
 }
@@ -731,8 +758,13 @@ static inline int PQsendClosePortal(PGconn *conn, const char *name) {
 
 static inline PGresult *PQfn(PGconn *conn, int function, int *result, int *length,
                              int is_number, const PQArgBlock *arguments, int count) {
-  int64_t at[ZP_SLOTS] = {0,         function,         ZP_AT(result), ZP_AT(length),
-                          is_number, ZP_AT(arguments), count};
+  int64_t at[ZP_SLOTS] = {0,
+                          function,
+                          ZSQL_ADDRESS(result),
+                          ZSQL_ADDRESS(length),
+                          is_number,
+                          ZSQL_ADDRESS(arguments),
+                          count};
   pq_engine(conn, ZP_OP_FUNCTION, at);
   return pq_take(conn, at);
 }
@@ -801,7 +833,7 @@ static inline pg_usec_time_t PQgetCurrentTimeUSec(void) {
 /* Free with PQfreemem. */
 static inline PGnotify *PQnotifies(PGconn *conn) {
   int64_t at[ZP_SLOTS] = {0};
-  return ZP_POINTER(PGnotify *, pq_engine(conn, ZP_OP_NOTIFY, at));
+  return ZSQL_POINTER(PGnotify *, pq_engine(conn, ZP_OP_NOTIFY, at));
 }
 
 static inline void PQfreeNotify(PGnotify *notify) {
@@ -812,7 +844,7 @@ static inline void PQfreeNotify(PGnotify *notify) {
 
 static inline int64_t pq_data(PGconn *c, int operation, int function, const void *data,
                               int size) {
-  int64_t at[ZP_SLOTS] = {0, function, ZP_AT(data), size};
+  int64_t at[ZP_SLOTS] = {0, function, ZSQL_ADDRESS(data), size};
   return pq_engine(c, operation, at);
 }
 
@@ -827,7 +859,7 @@ static inline int PQputCopyEnd(PGconn *conn, const char *error) {
 static inline int PQgetCopyData(PGconn *conn, char **buffer, int async) {
   int64_t at[ZP_SLOTS] = {0, ZP_PQgetCopyData, 0, async};
   pq_engine(conn, ZP_OP_GET, at);
-  *buffer = ZP_POINTER(char *, at[1]);
+  *buffer = ZSQL_POINTER(char *, at[1]);
   return (int)at[0];
 }
 
@@ -855,8 +887,8 @@ static inline int PQendcopy(PGconn *conn) {
 
 static inline size_t PQescapeStringConn(PGconn *conn, char *to, const char *from,
                                         size_t length, int *error) {
-  int64_t at[ZP_SLOTS] = {0, ZP_PQescapeStringConn, ZP_AT(from), (int64_t)length,
-                          ZP_AT(to)};
+  int64_t at[ZP_SLOTS] = {0, ZP_PQescapeStringConn, ZSQL_ADDRESS(from), (int64_t)length,
+                          ZSQL_ADDRESS(to)};
   pq_engine(conn, ZP_OP_ESCAPE, at);
   if (error) {
     *error = (int)at[1];
@@ -865,32 +897,34 @@ static inline size_t PQescapeStringConn(PGconn *conn, char *to, const char *from
 }
 
 static inline char *PQescapeLiteral(PGconn *conn, const char *text, size_t length) {
-  int64_t at[ZP_SLOTS] = {0, ZP_PQescapeLiteral, ZP_AT(text), (int64_t)length};
-  return ZP_POINTER(char *, pq_engine(conn, ZP_OP_ESCAPE, at));
+  int64_t at[ZP_SLOTS] = {0, ZP_PQescapeLiteral, ZSQL_ADDRESS(text), (int64_t)length};
+  return ZSQL_POINTER(char *, pq_engine(conn, ZP_OP_ESCAPE, at));
 }
 
 static inline char *PQescapeIdentifier(PGconn *conn, const char *text, size_t length) {
-  int64_t at[ZP_SLOTS] = {0, ZP_PQescapeIdentifier, ZP_AT(text), (int64_t)length};
-  return ZP_POINTER(char *, pq_engine(conn, ZP_OP_ESCAPE, at));
+  int64_t at[ZP_SLOTS] = {0, ZP_PQescapeIdentifier, ZSQL_ADDRESS(text),
+                          (int64_t)length};
+  return ZSQL_POINTER(char *, pq_engine(conn, ZP_OP_ESCAPE, at));
 }
 
 static inline unsigned char *PQescapeByteaConn(PGconn *conn, const unsigned char *from,
                                                size_t length, size_t *out_length) {
-  int64_t at[ZP_SLOTS] = {0, ZP_PQescapeByteaConn, ZP_AT(from), (int64_t)length};
+  int64_t at[ZP_SLOTS] = {0, ZP_PQescapeByteaConn, ZSQL_ADDRESS(from), (int64_t)length};
   pq_engine(conn, ZP_OP_ESCAPE, at);
   *out_length = (size_t)at[1];
-  return ZP_POINTER(unsigned char *, at[0]);
+  return ZSQL_POINTER(unsigned char *, at[0]);
 }
 
 static inline char *PQencryptPassword(const char *password, const char *user) {
-  int64_t at[ZP_SLOTS] = {0, ZP_AT(password), ZP_AT(user)};
-  return ZP_POINTER(char *, pq_call(ZP_OP_ENCRYPT, at));
+  int64_t at[ZP_SLOTS] = {0, ZSQL_ADDRESS(password), ZSQL_ADDRESS(user)};
+  return ZSQL_POINTER(char *, pq_call(ZP_OP_ENCRYPT, at));
 }
 
 static inline char *PQencryptPasswordConn(PGconn *conn, const char *password,
                                           const char *user, const char *algorithm) {
-  int64_t at[ZP_SLOTS] = {0, ZP_AT(password), ZP_AT(user), ZP_AT(algorithm), 1};
-  return ZP_POINTER(char *, pq_engine(conn, ZP_OP_ENCRYPT, at));
+  int64_t at[ZP_SLOTS] = {0, ZSQL_ADDRESS(password), ZSQL_ADDRESS(user),
+                          ZSQL_ADDRESS(algorithm), 1};
+  return ZSQL_POINTER(char *, pq_engine(conn, ZP_OP_ENCRYPT, at));
 }
 
 static inline PGresult *PQchangePassword(PGconn *conn, const char *user,
@@ -901,7 +935,7 @@ static inline PGresult *PQchangePassword(PGconn *conn, const char *user,
 /* ---- cancelling ---- */
 
 static inline int64_t pq_cancel(void *handle, int what) {
-  int64_t at[ZP_SLOTS] = {ZP_AT(handle), what};
+  int64_t at[ZP_SLOTS] = {ZSQL_ADDRESS(handle), what};
   return pq_call(ZP_OP_CANCEL, at);
 }
 
@@ -909,7 +943,7 @@ static inline int64_t pq_cancel(void *handle, int what) {
 static inline void *pq_cancel_new(PGconn *conn, int what, size_t size) {
   void *handle = calloc(1, size);
   if (handle) {
-    int64_t at[ZP_SLOTS] = {ZP_AT(handle), what, ZP_HANDLE(conn)};
+    int64_t at[ZP_SLOTS] = {ZSQL_ADDRESS(handle), what, ZP_HANDLE(conn)};
     pq_call(ZP_OP_CANCEL, at);
     if (!at[1]) {
       free(handle);
@@ -924,7 +958,8 @@ static inline PGcancel *PQgetCancel(PGconn *conn) {
 }
 
 static inline int PQcancel(PGcancel *cancel, char *error, int size) {
-  int64_t at[ZP_SLOTS] = {ZP_AT(cancel), ZP_CANCEL_SEND, ZP_AT(error), size};
+  int64_t at[ZP_SLOTS] = {ZSQL_ADDRESS(cancel), ZP_CANCEL_SEND, ZSQL_ADDRESS(error),
+                          size};
   return (int)pq_call(ZP_OP_CANCEL, at);
 }
 
@@ -966,7 +1001,7 @@ static inline int PQcancelSocket(const PGcancelConn *cancel) {
 static inline char *PQcancelErrorMessage(const PGcancelConn *cancel) {
   static char *unconnected;
   char **slot = cancel ? &((PGcancelConn *)cancel)->error : &unconnected;
-  char *text = ZP_POINTER(char *, pq_cancel((void *)cancel, ZP_CANCEL_ERROR));
+  char *text = ZSQL_POINTER(char *, pq_cancel((void *)cancel, ZP_CANCEL_ERROR));
   free(*slot);
   *slot = text;
   return text;
@@ -1028,11 +1063,11 @@ static inline Oid lo_import(PGconn *conn, const char *path) {
 }
 
 static inline Oid lo_import_with_oid(PGconn *conn, const char *path, Oid object) {
-  return (Oid)pq_large(conn, ZP_lo_import_with_oid, object, ZP_AT(path), 0);
+  return (Oid)pq_large(conn, ZP_lo_import_with_oid, object, ZSQL_ADDRESS(path), 0);
 }
 
 static inline int lo_export(PGconn *conn, Oid object, const char *path) {
-  return (int)pq_large(conn, ZP_lo_export, object, ZP_AT(path), 0);
+  return (int)pq_large(conn, ZP_lo_export, object, ZSQL_ADDRESS(path), 0);
 }
 
 static inline int lo_unlink(PGconn *conn, Oid object) {
@@ -1048,11 +1083,11 @@ static inline int lo_close(PGconn *conn, int fd) {
 }
 
 static inline int lo_read(PGconn *conn, int fd, char *buffer, size_t size) {
-  return (int)pq_large(conn, ZP_lo_read, fd, ZP_AT(buffer), (int64_t)size);
+  return (int)pq_large(conn, ZP_lo_read, fd, ZSQL_ADDRESS(buffer), (int64_t)size);
 }
 
 static inline int lo_write(PGconn *conn, int fd, const char *data, size_t size) {
-  return (int)pq_large(conn, ZP_lo_write, fd, ZP_AT(data), (int64_t)size);
+  return (int)pq_large(conn, ZP_lo_write, fd, ZSQL_ADDRESS(data), (int64_t)size);
 }
 
 static inline int lo_lseek(PGconn *conn, int fd, int offset, int whence) {

@@ -8,6 +8,7 @@
 #include <zx.h>
 #endif
 #include "../bytes/ziran_bytes.h"
+#include "../sql/buffer.h"
 #include "conninfo.h"
 #include "pqexpbuffer.h"
 
@@ -269,11 +270,6 @@ typedef struct pgresAttDesc {
   int typlen, atttypmod;
 } PGresAttDesc;
 
-typedef struct pq_block {
-  struct pq_block *next;
-  void *data;
-} pq_block;
-
 typedef struct {
   char *value;
   int len;
@@ -323,7 +319,7 @@ struct pg_result {
   int fields, count, capacity, binary;
   PGresAttDesc *attrs;
   pq_cell **rows;
-  pq_block *blocks;
+  ZsqlPool pool;
   size_t bytes;
   char empty[1];
 };
@@ -457,23 +453,11 @@ static inline void *PQresultAlloc(PGresult *r, size_t n) {
   if (!n) {
     return r->empty;
   }
-  if (n > (size_t)-1 - sizeof(pq_block) ||
-      r->bytes > (size_t)-1 - sizeof(pq_block) - n) {
-    return NULL;
+  void *data = r->bytes <= (size_t)-1 - n ? zsql_pool_take(&r->pool, n) : NULL;
+  if (data) {
+    r->bytes += n;
   }
-  pq_block *b = malloc(sizeof(pq_block));
-  if (!b) {
-    return NULL;
-  }
-  b->data = malloc(n);
-  if (!b->data) {
-    free(b);
-    return NULL;
-  }
-  b->next = r->blocks;
-  r->blocks = b;
-  r->bytes += sizeof(pq_block) + n;
-  return b->data;
+  return data;
 }
 
 static inline size_t PQresultMemorySize(const PGresult *r) {
@@ -490,12 +474,7 @@ static inline void PQclear(PGresult *r) {
       e->proc(PGEVT_RESULTDESTROY, &info, e->pass);
     }
   }
-  while (r->blocks) {
-    pq_block *b = r->blocks;
-    r->blocks = b->next;
-    free(b->data);
-    free(b);
-  }
+  zsql_pool_free(&r->pool);
   free(r->rows);
   free(r);
 }
