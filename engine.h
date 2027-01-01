@@ -111,7 +111,9 @@ typedef struct pq_text {
 
 #define ZP_HANDLE(c) ((c) ? ZSQL_ADDRESS(&(c)->handle) : 0)
 
-#define pq_call(operation, at) zsql_native(zxv_native("libpq.engine"), operation, at)
+static inline int64_t pq_call(int operation, int64_t *at) {
+  return zsql_native(zxv_native("libpq.engine"), operation, at);
+}
 
 static inline void pq_trace_write(FILE *file, int64_t address) {
   char *text = ZSQL_POINTER(char *, address);
